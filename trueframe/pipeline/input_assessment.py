@@ -2,22 +2,10 @@
 #
 # Input Assessment Module
 # -----------------------
-# Avalia a qualidade, origem e integridade estrutural de uma imagem de entrada
-# antes de o pipeline forense ser executado. Determina quais módulos de análise
-# são confiáveis dado o estado da imagem.
+# Evaluates image quality, origin, and structural integrity before the forensic
+# pipeline runs. Determines which analysis modules are reliable given the image state.
 #
-# Dependências: numpy, scipy, Pillow
-# Sem deep learning — este módulo deve ser rápido e leve.
-#
-# Changelog:
-#   v3 → v4:
-#   - BUGFIX brisque_libsvm: adicionado ao caminho de busca trueframe/ direto
-#   - BUGFIX NIQE shape (10,)≠(36,): _patch_features agora retorna 36 features
-#     (mesmo vetor BRISQUE escala-1) para compatibilidade com modelparameters.mat
-#   - BUGFIX resampling falso positivo em fotos de câmera: detect_resampling
-#     aceita has_camera_exif; se True, bypassa o canonical size check (câmeras
-#     têm resoluções nativas que não são múltiplos de tamanhos de geradores IA).
-#     Threshold de is_resampled elevado para > 0.5 (requer ambos os sinais).
+# Dependencies: numpy, scipy, Pillow
 
 from __future__ import annotations
 
@@ -37,7 +25,7 @@ import brisque_libsvm
 
 
 # ---------------------------------------------------------------------------
-# Constantes
+# Constants
 # ---------------------------------------------------------------------------
 
 AI_CANONICAL_SIZES = {256, 512, 640, 768, 1024, 1280, 1536, 2048}
@@ -61,14 +49,13 @@ FFT_PEAK_THRESHOLD = 3.5
 
 
 # ---------------------------------------------------------------------------
-# 1. MSCN
+# MSCN
 # ---------------------------------------------------------------------------
 
 def compute_mscn(gray: np.ndarray, sigma: float = 7 / 6) -> np.ndarray:
     """
-    Coeficientes MSCN (Mean Subtracted Contrast Normalized).
-    Mittal et al. 2012: Î(i,j) = (I(i,j) - mu(i,j)) / (sigma(i,j) + C)
-    C=1.0 evita divisão por zero em regiões planas.
+    Mean Subtracted Contrast Normalized coefficients (Mittal et al. 2012).
+    Î(i,j) = (I(i,j) - μ(i,j)) / (σ(i,j) + C), C=1.0 stabilizes flat regions.
     """
     k = 3
     y, x   = np.mgrid[-k:k + 1, -k:k + 1]
@@ -83,14 +70,14 @@ def compute_mscn(gray: np.ndarray, sigma: float = 7 / 6) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 2. GGD
+# GGD
 # ---------------------------------------------------------------------------
 
 def fit_ggd(coefficients: np.ndarray) -> tuple[float, float]:
     """
-    Ajusta GGD pelo método dos momentos (Sharifi & Leon-Garcia, 1995).
-    r(a) = Gamma(2/a)^2 / (Gamma(1/a) * Gamma(3/a))
-    Retorna (alpha, sigma_sq).
+    Fits a GGD by method of moments (Sharifi & Leon-Garcia, 1995).
+    r(α) = Γ(2/α)² / (Γ(1/α)·Γ(3/α)) — minimize |r(α) - r̂| to recover α,
+    then derive β from the second moment. Returns (alpha, sigma_sq).
     """
     c     = coefficients.ravel().astype(np.float64)
     r_hat = (np.mean(np.abs(c)) ** 2) / (np.mean(c ** 2) + 1e-12)
@@ -106,13 +93,14 @@ def fit_ggd(coefficients: np.ndarray) -> tuple[float, float]:
 
 
 # ---------------------------------------------------------------------------
-# 3. AGGD
+# AGGD
 # ---------------------------------------------------------------------------
 
 def fit_aggd(coefficients: np.ndarray) -> tuple[float, float, float, float]:
     """
-    Ajusta AGGD a produtos de vizinhos MSCN.
-    Retorna (alpha, mean, sigma_l_sq, sigma_r_sq).
+    Fits an Asymmetric GGD to MSCN neighbor products.
+    Left/right tails are fit separately — σ_l and σ_r capture directional asymmetry
+    in the coefficient distribution. Returns (alpha, mean, sigma_l_sq, sigma_r_sq).
     """
     c     = coefficients.ravel().astype(np.float64)
     left  = c[c < 0]
@@ -137,13 +125,13 @@ def fit_aggd(coefficients: np.ndarray) -> tuple[float, float, float, float]:
 
 
 # ---------------------------------------------------------------------------
-# 4. BRISQUE features (36-dim)
+# BRISQUE features (36-dim)
 # ---------------------------------------------------------------------------
 
 def extract_brisque_features(gray: np.ndarray) -> np.ndarray:
     """
-    Vetor BRISQUE 36-dim: 18 features por escala (original + 0.5x).
-    18 = 2 params GGD + 4 pares vizinhos x 4 params AGGD.
+    36-dim BRISQUE feature vector: 18 features per scale (original + 0.5×).
+    18 = 2 GGD params (MSCN) + 4 neighbor pairs × 4 AGGD params.
     Mittal et al. IEEE TIP 2012.
     """
     def _scale(img: np.ndarray) -> np.ndarray:
@@ -161,24 +149,22 @@ def extract_brisque_features(gray: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 5. BRISQUE score
+# BRISQUE score
 # ---------------------------------------------------------------------------
 
 def _load_brisque_module():
     """
-    Carrega brisque_libsvm.py de forma robusta.
-    Procura em: pacote instalado → relativo → filesystem (trueframe/ e raiz).
+    Robust loader for brisque_libsvm.py.
+    Search order: installed package → relative import → filesystem
+    (trueframe/ and project root).
     """
-    import sys # <-- Add this import    
-
-    # Tentativa 1: pacote instalado
+    import sys
     try:
         import importlib
         return importlib.import_module('trueframe.pipeline.brisque_libsvm')
     except ImportError:
         pass
 
-    # Tentativa 2: import relativo
     try:
         from importlib import import_module
         pkg = __name__.rsplit('.', 1)[0] if '.' in __name__ else None
@@ -187,12 +173,11 @@ def _load_brisque_module():
     except ImportError:
         pass
 
-    # Tentativa 3: filesystem — procura em trueframe/ e em diretórios pai
-    import importlib.util # Ensure this is available
+    import importlib.util 
     here = Path(__file__).resolve().parent
     candidates = [
-        here / 'brisque_libsvm.py',           # mesmo diretório (trueframe/)
-        here.parent / 'brisque_libsvm.py',    # raiz do projeto
+        here / 'brisque_libsvm.py',           
+        here.parent / 'brisque_libsvm.py',   
         here / 'pipeline' / 'brisque_libsvm.py',
     ]
     for candidate in candidates:
@@ -200,10 +185,7 @@ def _load_brisque_module():
             spec = importlib.util.spec_from_file_location('brisque_libsvm', candidate)
             mod  = importlib.util.module_from_spec(spec)
             
-            # --- CRITICAL FIX ---
-            # Dataclasses need the module to exist in sys.modules to evaluate type hints
             sys.modules['brisque_libsvm'] = mod 
-            # --------------------
             
             spec.loader.exec_module(mod)
             return mod
@@ -217,9 +199,9 @@ def brisque_score(
     range_path: Optional[str] = None,
 ) -> float:
     """
-    Score BRISQUE. Com allmodel+allrange: SVR calibrado [0,100].
-    Sem modelos: heurística via desvio do alpha GGD em relação a 2.0.
-    Menor score = melhor qualidade / mais natural.
+    BRISQUE quality score. With allmodel + allrange: calibrated SVR output in [0, 100].
+    Without models: heuristic based on GGD alpha deviation from 2.0 (Gaussian baseline).
+    Lower score = higher perceptual quality / more natural statistics.
     """
     features = extract_brisque_features(image)
 
@@ -228,27 +210,24 @@ def brisque_score(
                 m = brisque_libsvm.load_brisque_model(model_path, range_path)
                 return brisque_libsvm.predict_brisque(features, m)
             except Exception as e:
-                _warnings.warn(f"BRISQUE modelo falhou ({e}). Usando heurística.")
+                _warnings.warn(f"BRISQUE model failed ({e}). Falling back to heuristic.")
 
-    # Heurística: imagens naturais têm alpha ≈ 2.0
     alpha_mean = (features[0] + features[18]) / 2.0
     return float(np.clip(abs(alpha_mean - 2.0) * 25.0, 0.0, 100.0))
 
 
 # ---------------------------------------------------------------------------
-# 6. NIQE score
+# NIQE score
 # ---------------------------------------------------------------------------
 
 def niqe_score(gray: np.ndarray, model_path: Optional[str] = None) -> float:
     """
-    Score NIQE via distância de Mahalanobis.
-    Mittal et al. IEEE SPL 2013. Menor = mais natural.
+    NIQE via Mahalanobis distance between test and reference MSCN statistics
+    (Mittal et al. IEEE SPL 2013). Lower = more natural.
 
-    IMPORTANTE: o modelparameters.mat do repositório oficial (Bovik/csjunxu)
-    foi treinado com 36 features por patch — o mesmo vetor BRISQUE em escala
-    única (18 features) extraído em dois tamanhos de patch concatenados, ou
-    simplesmente as 36 features BRISQUE completas. Nossa implementação usa
-    extract_brisque_features() por patch para garantir compatibilidade de shape.
+    Only patches with variance ≥ 75% of mean patch variance are used —
+    flat/uniform patches carry no structural information and would dilute the
+    feature mean toward a degenerate estimate.
     """
     patch_size, stride = 96, 64
     h, w = gray.shape
@@ -261,12 +240,10 @@ def niqe_score(gray: np.ndarray, model_path: Optional[str] = None) -> float:
     if not patches:
         return float('nan')
 
-    # Filtra patches planos
     variances     = [float(np.var(p)) for p in patches]
     threshold     = 0.75 * float(np.mean(variances))
     sharp_patches = [p for p, v in zip(patches, variances) if v >= threshold] or patches
 
-    # 36 features por patch — compatível com modelparameters.mat (shape 36,)
     F       = np.array([extract_brisque_features(p) for p in sharp_patches])
     mu_test = np.mean(F, axis=0)                                              # (36,)
     cov_t   = np.cov(F, rowvar=False) + np.eye(F.shape[1]) * 1e-6            # (36,36)
@@ -288,21 +265,21 @@ def niqe_score(gray: np.ndarray, model_path: Optional[str] = None) -> float:
             return score
 
         except Exception as e:
-            _warnings.warn(f"NIQE modelo falhou ({e}). Usando heurística.")
+            _warnings.warn(f"NIQE model failed ({e}). Falling back to heuristic.")
 
-    # Heurística: desvio médio do alpha em relação a 2.0
     return float(np.clip(np.mean(np.abs(F[:, 0] - 2.0)) * 3.0, 0.0, 20.0))
 
 
 # ---------------------------------------------------------------------------
-# 7. JPEG Q-Factor
+# JPEG Q-Factor
 # ---------------------------------------------------------------------------
 
 def estimate_jpeg_qfactor(image: Image.Image) -> Optional[int]:
     """
-    Estima Q-factor JPEG (0-100) pela quantization table de luminância.
-    Inverte a fórmula de escalonamento do Annex K (ISO 10918-1).
-    Retorna None se não houver tabela de quantização.
+    Estimates JPEG Q-factor (0–100) from the luminance quantization table.
+    Inverts the Annex K scaling formula (ISO 10918-1): s = median(luma / std50) * 50,
+    then maps s → Q via the piecewise inverse of the libjpeg scaling function.
+    Returns None if no quantization table is present.
     """
     qt = getattr(image, 'quantization', None)
     if not qt:
@@ -339,11 +316,11 @@ def estimate_jpeg_qfactor(image: Image.Image) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
-# 8. Chroma Subsampling
+# Chroma Subsampling
 # ---------------------------------------------------------------------------
 
 def detect_chroma_subsampling(image: Image.Image) -> dict:
-    """Detecta chroma subsampling do JPEG via Pillow info dict."""
+    """Reads chroma subsampling scheme directly from the JPEG info dict."""
     code = int(image.info.get('subsampling', -1))
     return {
         'scheme':         {0: '4:4:4', 1: '4:2:2', 2: '4:2:0'}.get(code, 'unknown'),
@@ -353,7 +330,7 @@ def detect_chroma_subsampling(image: Image.Image) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 9. Detecção de Resampling
+# Resampling Detection
 # ---------------------------------------------------------------------------
 
 def detect_resampling(
@@ -362,42 +339,36 @@ def detect_resampling(
     has_camera_exif: bool = False,
 ) -> dict:
     """
-    Detecta redimensionamento por dois sinais complementares:
+    Two complementary signals for post-generation resizing:
 
-    Sinal 1 — Resolução canônica:
-        Geradores de IA produzem resoluções fixas (512, 768, 1024...).
-        Se ambas as dimensões não forem múltiplos dessas resoluções,
-        houve redimensionamento pós-geração.
+    Signal 1 — Canonical resolution:
+        AI generators produce fixed output dimensions (512, 768, 1024...).
+        If neither dimension is a multiple of a canonical size, the image was
+        likely resized after generation.
+        Exception: when has_camera_exif=True, the resolution is native camera output
+        (e.g. 6240×4160 on a Canon 6D) — canonical check is bypassed to avoid
+        false positives on authentic photographs.
 
-        EXCEÇÃO IMPORTANTE: se has_camera_exif=True, a imagem veio de uma
-        câmera real com resolução nativa própria (ex: 6240×4160 da Canon 6D).
-        Câmeras não são geradores de IA, então ignoramos o canonical check
-        para evitar falso positivo.
+    Signal 2 — Spectral periodicity (FFT):
+        Bilinear/bicubic interpolation introduces periodic peaks in the spectrum,
+        detectable by z-score: point > μ + 3.5σ.
 
-    Sinal 2 — Periodicidade espectral (FFT):
-        Interpolação bilinear/bicúbica introduz picos periódicos no espectro.
-        Detectados por Z-score: ponto > mu + 3.5*sigma.
-
-    Threshold: confidence > 0.5 (requer AMBOS os sinais).
-    Com apenas um sinal ativo: confidence = 0.5, is_resampled = False.
-
-    Returns dict com is_resampled, confidence, e detalhes dos sinais.
+    Requires both signals (confidence > 0.5) to flag as resampled — a single signal
+    alone yields confidence = 0.5, is_resampled = False.
     """
     w, h = image_size
 
     def _canonical(dim: int) -> bool:
         return dim in AI_CANONICAL_SIZES or any(dim % s == 0 for s in AI_CANONICAL_SIZES)
 
-    # Se tem EXIF de câmera, a resolução é nativa — não aplica canonical check
     if has_camera_exif:
-        canonical_match = True   # exonera a imagem do sinal 1
+        canonical_match = True   # native camera resolution — exempt from signal 1
     else:
         canonical_match = bool(_canonical(w) and _canonical(h))
 
     nearest   = lambda d: int(min(AI_CANONICAL_SIZES, key=lambda s: abs(s - d)))
     suspected = (nearest(w), nearest(h)) if not canonical_match else None
 
-    # Sinal 2: picos espectrais (FFT)
     fft_mag = np.abs(np.fft.fftshift(np.fft.fft2(gray)))
     cy, cx  = np.array(fft_mag.shape) // 2
     fft_mag[cy - 5:cy + 5, cx - 5:cx + 5] = 0.0
@@ -410,8 +381,7 @@ def detect_resampling(
     signals    = [not canonical_match, peaks]
     confidence = float(sum(signals) / len(signals))
 
-    # Threshold > 0.5 exige ambos os sinais (confidence == 1.0)
-    # Com apenas um sinal: confidence = 0.5 → is_resampled = False
+    # confidence > 0.5 requires both signals (confidence == 1.0)
     return {
         'is_resampled':            bool(confidence > 0.5),
         'confidence':              round(confidence, 4),
@@ -422,7 +392,7 @@ def detect_resampling(
 
 
 # ---------------------------------------------------------------------------
-# 10. Detecção de Screenshot
+# Screenshot Detection
 # ---------------------------------------------------------------------------
 
 def detect_screenshot(
@@ -432,26 +402,28 @@ def detect_screenshot(
     image_format: Optional[str] = None,
 ) -> dict:
     """
-    Detecta screenshots por 4 sinais complementares. Decisão: >= 2 sinais.
+    Four complementary signals, decision threshold: ≥ 2 active.
 
-    Sinal 4 (bordas abruptas e inteiras):
-        PNGs lossless têm todos os gradientes inteiros por definição.
-        A versão corrigida exige bordas ABRUPTAS (|grad| >= 10) E inteiras,
-        evitando falso positivo em PNGs fotorrealistas gerados por IA.
+    Signal 4 (abrupt integer-valued edges):
+        Lossless PNGs have integer-valued gradients by definition, which would
+        trivially fire this signal. The corrected version requires edges to be
+        both abrupt (|grad| ≥ 10) AND integer-valued — this combination is
+        characteristic of UI rendering and avoids false positives on
+        photorealistic AI-generated PNGs.
     """
     w, h = image_size
 
-    # Sinal 1: resolução de tela
+    # Signal 1: screen resolution match
     s1 = bool(
         (w, h) in COMMON_SCREEN_RESOLUTIONS or
         (h, w) in COMMON_SCREEN_RESOLUTIONS
     )
 
-    # Sinal 2: sem EXIF de câmera
+    # Signal 2: no camera EXIF fields
     cam = {'Make', 'Model', 'FocalLength', 'ExposureTime', 'FNumber'}
     s2  = bool(not (exif and any(k in exif for k in cam)))
 
-    # Sinal 3: picos ortogonais no FFT (bordas de UI)
+    # Signal 3: orthogonal FFT peaks from UI edges
     log_mag      = np.log1p(np.abs(np.fft.fftshift(np.fft.fft2(gray))))
     cy, cx       = np.array(log_mag.shape) // 2
     overall_mean = float(np.mean(log_mag))
@@ -459,7 +431,7 @@ def detect_screenshot(
     v_mean       = float(np.mean(log_mag[:, cx - 3:cx + 3]))
     s3           = bool((h_mean > overall_mean * 1.4) or (v_mean > overall_mean * 1.4))
 
-    # Sinal 4: bordas abruptas E inteiras (corrigido para PNG lossless)
+    # Signal 4: abrupt integer-valued gradients (see docstring)
     grads       = np.concatenate([
         np.abs(np.diff(gray, axis=0).ravel()),
         np.abs(np.diff(gray, axis=1).ravel()),
@@ -483,7 +455,7 @@ def detect_screenshot(
 
 
 # ---------------------------------------------------------------------------
-# 11. EXIF
+# EXIF
 # ---------------------------------------------------------------------------
 
 def _extract_exif(image: Image.Image) -> dict:
@@ -497,7 +469,7 @@ def _extract_exif(image: Image.Image) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 12. assess_input — ponto de entrada principal
+# assess_input — entry point
 # ---------------------------------------------------------------------------
 
 def assess_input(
@@ -507,18 +479,18 @@ def assess_input(
     niqe_model_path:    Optional[str] = None,
 ) -> dict:
     """
-    Avalia qualidade e origem da imagem. Orquestra todos os sub-módulos
-    e retorna dict com scores, flags de origem e decisões de pipeline.
+    Evaluates image quality and origin. Orchestrates all sub-modules and returns
+    a dict with quality scores, origin flags, and pipeline activation decisions.
 
     Args:
-        image              : PIL Image (qualquer modo).
-        brisque_model_path : caminho para `allmodel` (LibSVM SVR).
-        brisque_range_path : caminho para `allrange` (LibSVM svm-scale).
-        niqe_model_path    : caminho para niqe_model_release.mat.
+        image              : PIL Image (any mode).
+        brisque_model_path : path to `allmodel` (LibSVM SVR).
+        brisque_range_path : path to `allrange` (LibSVM svm-scale).
+        niqe_model_path    : path to niqe_model_release.mat.
     """
     pipeline_warnings: list[str] = []
 
-    # Captura formato ANTES de convert() — convert() apaga image.format
+    # fmt must be captured before convert() — PIL clears image.format on conversion
     fmt = getattr(image, 'format', None)
     if image.mode != 'RGB':
         image = image.convert('RGB')
@@ -526,30 +498,26 @@ def assess_input(
     gray = np.array(image.convert('L'), dtype=np.float64)
     size = image.size  # (width, height)
 
-    # EXIF
     exif            = _extract_exif(image)
     cam_fields      = {'Make', 'Model', 'FocalLength', 'ExposureTime', 'FNumber'}
     has_camera_exif = bool(any(k in exif for k in cam_fields))
 
-    # Sub-módulos
     jpeg_qfactor      = estimate_jpeg_qfactor(image)
     chroma            = detect_chroma_subsampling(image)
     screenshot_result = detect_screenshot(gray, size, exif, image_format=fmt)
 
-    # Resampling: passa has_camera_exif para evitar falso positivo em fotos de câmera
+    # has_camera_exif passed to suppress false positives on native camera resolutions
     resampling_result = detect_resampling(gray, size, has_camera_exif=has_camera_exif)
 
-    # Scores de qualidade
     brisque = brisque_score(gray, brisque_model_path, brisque_range_path)
     niqe    = niqe_score(gray, niqe_model_path)
 
-    # Flags derivadas
     is_heavily_compressed = bool(jpeg_qfactor is not None and jpeg_qfactor < QFACTOR_NOISE_THRESHOLD)
     is_screenshot         = screenshot_result['is_screenshot']
     is_resampled          = resampling_result['is_resampled']
 
     # -----------------------------------------------------------------------
-    # Ativação do pipeline
+    # Pipeline activation
     # -----------------------------------------------------------------------
     all_modules = ['fft', 'noise_srm', 'dct', 'exif', 'deep_learning', 'face_geometry', 'c2pa']
     disabled: set[str] = set()
@@ -560,8 +528,8 @@ def assess_input(
         weights['fft']           *= 0.5
         weights['deep_learning'] *= 1.5
         pipeline_warnings.append(
-            "Screenshot detectado — EXIF, SRM e C2PA desativados. "
-            "Peso do DL aumentado."
+            "Screenshot detected — EXIF, SRM and C2PA disabled. "
+            "Deep learning weight increased."
         )
 
     if is_heavily_compressed:
@@ -569,32 +537,32 @@ def assess_input(
         weights['dct']           *= 0.6
         weights['deep_learning'] *= 1.3
         pipeline_warnings.append(
-            f"Q-factor JPEG baixo ({jpeg_qfactor}) — SRM desativado. "
-            "DCT com peso reduzido."
+            f"Low JPEG Q-factor ({jpeg_qfactor}) — SRM disabled. "
+            "DCT weight reduced."
         )
 
     if jpeg_qfactor is not None and jpeg_qfactor < QFACTOR_DCT_THRESHOLD:
         disabled.add('dct')
         pipeline_warnings.append(
-            f"Q-factor JPEG muito baixo ({jpeg_qfactor}) — DCT também desativado."
+            f"Very low JPEG Q-factor ({jpeg_qfactor}) — DCT module also disabled."
         )
 
     if chroma['code'] == CHROMA_COMPRESSED and 'noise_srm' not in disabled:
         weights['noise_srm'] *= 0.7
-        pipeline_warnings.append("Chroma 4:2:0 — peso do SRM reduzido.")
+        pipeline_warnings.append("Chroma 4:2:0 — SRM weight reduced.")
 
     if not has_camera_exif and 'exif' not in disabled:
         weights['exif'] *= 0.5
-        pipeline_warnings.append("EXIF de camera ausente — peso do modulo EXIF reduzido.")
+        pipeline_warnings.append("No camera EXIF — EXIF module weight reduced.")
 
     if is_resampled:
         weights['noise_srm'] = weights.get('noise_srm', 1.0) * 0.8
         weights['fft']       *= 0.8
         pipeline_warnings.append(
-            "Resampling detectado — pesos de FFT e SRM reduzidos."
+            "Resampling detected — FFT and SRM weights reduced."
         )
 
-    # Normaliza ativos; zera desativados
+    # Normalize active weights; zero out disabled modules
     active_modules = [m for m in all_modules if m not in disabled]
     total_weight   = sum(weights[m] for m in active_modules)
     normalised: dict[str, float] = {
@@ -640,15 +608,15 @@ if __name__ == '__main__':
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument('image',
-        help='Caminho para a imagem a avaliar.')
+        help='Path to the image to evaluate.')
     parser.add_argument('--brisque-model', metavar='PATH', default=None,
-        help='Caminho para allmodel (LibSVM SVR).')
+        help='Path to allmodel (LibSVM SVR).')
     parser.add_argument('--brisque-range', metavar='PATH', default=None,
-        help='Caminho para allrange (LibSVM svm-scale).')
+        help='Path to allrange (LibSVM svm-scale).')
     parser.add_argument('--niqe-model', metavar='PATH', default=None,
-        help='Caminho para niqe_model_release.mat.')
+        help='Path to niqe_model_release.mat.')
     parser.add_argument('--show-exif', action='store_true',
-        help='Inclui EXIF completo na saída.')
+        help='Include full EXIF in output.')
     args = parser.parse_args()
 
     img    = Image.open(args.image)
@@ -661,6 +629,6 @@ if __name__ == '__main__':
 
     if not args.show_exif:
         keys           = list(result.pop('exif').keys())
-        result['exif'] = f'({len(keys)} campos — use --show-exif para ver)'
+        result['exif'] = f'({len(keys)} fields — use --show-exif to display)'
 
     print(json.dumps(result, indent=2, default=str))

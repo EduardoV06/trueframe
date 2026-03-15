@@ -2,62 +2,47 @@
 #
 # Noise Residual Analysis Module (PRNU + SRM)
 # --------------------------------------------
-# Analisa o resíduo de ruído da imagem para detectar ausência ou
-# inconsistência dos padrões de ruído característicos de câmeras reais.
+# Analyzes the image noise residual to detect the absence or inconsistency
+# of noise patterns characteristic of real camera sensors.
 #
-# Técnicas implementadas:
+# Techniques:
 #   1. PRNU (Photo Response Non-Uniformity) via Wavelet Wiener
-#   2. SRM (Spatial Rich Model) via filtro Laplaciano
-#   3. Estatísticas do resíduo: variância, kurtosis, skewness
-#   4. Mapa de uniformidade espacial do ruído (patch-based)
-#   5. Análise espectral do resíduo de ruído (FFT do resíduo PRNU)
+#   2. SRM (Spatial Rich Model) via Laplacian filter
+#   3. Residual statistics: variance, kurtosis, skewness
+#   4. Spatial noise uniformity map (patch-based)
+#   5. Spectral analysis of the PRNU noise residual (FFT of residual)
 #
 # ---------------------------------------------------------------------------
-# NOTA ARQUITETURAL — FFT neste módulo vs. fft_analysis.py
+# ARCHITECTURAL NOTE — FFT here vs. fft_analysis.py
 # ---------------------------------------------------------------------------
-# Este módulo contém análise de FFT, mas opera sobre o RESÍDUO DE RUÍDO
-# (saída da decomposição wavelet), NÃO sobre a imagem original.
-#
-# Esses são dois sinais completamente diferentes:
-#
 #   noise_analysis._analyze_residual_spectrum(prnu_residual):
-#       Detecta PERIODICIDADE NO RUÍDO — redes convolucionais introduzem
-#       padrões periódicos no resíduo que traem sua origem sintética.
-#       Sinal: picos espectrais no resíduo indicam ruído estruturado (CNN).
+#       Operates on the WAVELET NOISE RESIDUAL. Detects periodicity injected
+#       by convolutional networks into the noise layer — a stride artifact
+#       that betrays synthetic origin.
+#       Signal: spectral peaks in the residual indicate structured (CNN) noise.
 #
 #   fft_analysis.analyze_fft(image):
-#       Detecta ARTEFATOS DE FREQUÊNCIA NA IMAGEM ORIGINAL — GANs e
-#       modelos de difusão deixam fingerprints no espectro de potência da
-#       imagem (desvio no rolloff de altas frequências, grade periódica).
-#       Sinal: desvio da curva 1/f natural de fotografias reais.
+#       Operates on the ORIGINAL IMAGE. Detects power spectrum fingerprints —
+#       deviation from the natural 1/f² rolloff that GANs and diffusion models
+#       fail to reproduce, plus periodic upsampling grid artifacts.
+#       Signal: shallow spectral slope, checkerboard peaks in the full image PSD.
 #
-# Os dois módulos são complementares e devem coexistir como módulos separados.
+# These two modules are complementary and must remain separate.
 # ---------------------------------------------------------------------------
 #
-# Output contract (para o Ensemble Layer):
+# Output contract (Ensemble Layer):
 #   {
 #     'module':          'noise_srm',
 #     'enabled':         bool,
-#     'score':           float,   # 0.0 = certamente real, 1.0 = certamente sintético
-#     'confidence':      float,   # 0.0 – 1.0
-#     'ensemble_weight': float,   # herdado do input_assessment
-#     'features':        dict,    # features detalhadas para explainability
-#     'visualizations':  dict,    # arrays prontos para plot
+#     'score':           float,   # 0.0 = real, 1.0 = synthetic
+#     'confidence':      float,
+#     'ensemble_weight': float,
+#     'features':        dict,
+#     'visualizations':  dict,
 #     'warnings':        list[str],
 #   }
 #
-# Dependências: numpy, scipy, pywavelets, opencv-python, Pillow
-#
-# Changelog:
-#   v1: rascunho inicial com prnu() e srm() isolados
-#   v2: refatoração em módulo de pipeline com contrato de output uniforme,
-#       adição de análise estatística completa, uniformidade espacial,
-#       análise espectral do resíduo, CLI standalone,
-#       integração com assessment dict do input_assessment.py
-#   v3: nota arquitetural explícita separando este FFT do fft_analysis.py;
-#       documentação dos limiares de kurtosis com justificativa de câmera;
-#       MAD em _compute_spatial_uniformity (mais robusto que CV puro);
-#       score espectral com saturação por componente.
+# Dependencies: numpy, scipy, pywavelets, opencv-python, Pillow
 
 from __future__ import annotations
 
@@ -71,47 +56,44 @@ from scipy import fftpack, stats
 
 
 # ---------------------------------------------------------------------------
-# Constantes
+# Constants
 # ---------------------------------------------------------------------------
 
-# Faixa de variância de resíduo PRNU para imagens de câmera real.
-# Abaixo de LOW → ruído ausente (sintético). Acima de HIGH → imagem
-# muito ruidosa (ISO alto) — confiança do módulo é reduzida.
+# Real camera PRNU residual variance range.
+# Below LOW → noise absent (synthetic). Above HIGH → very noisy image (high ISO),
+# module confidence is reduced.
 PRNU_VAR_LOW  = 5.0
 PRNU_VAR_HIGH = 300.0
 
-# Variância SRM: acima deste valor indica quebras de correlação local.
-# O filtro Laplaciano amplifica descontinuidades; imagens com splicing
-# ou regiões de origem diferente geram valores consistentemente altos.
+# SRM residual variance threshold. The Laplacian amplifies spatial correlation
+# breaks; splicing or multi-origin regions produce consistently elevated values.
 SRM_VAR_THRESHOLD = 2.0
 
-# Patch size para análise de uniformidade espacial do ruído.
 UNIFORMITY_PATCH = 64
 
-# Kurtosis do resíduo PRNU:
-# Ruído Gaussiano puro → kurtosis de Pearson ≈ 3.
-# Abaixo de LOW → resíduo excessivamente uniforme (sintético / suavizado).
-# Acima de HIGH → ruído com estrutura excessiva (manipulação ou artefatos de IA).
+# PRNU residual kurtosis bounds.
+# Pure Gaussian noise → Pearson kurtosis ≈ 3.
+# Below LOW → residual is too uniform (synthetic / over-smoothed).
+# Above HIGH → excessive structure in residual (AI artifacts or manipulation).
 KURTOSIS_RESIDUAL_LOW  = 1.5
 KURTOSIS_RESIDUAL_HIGH = 8.0
 
-# Análise espectral do resíduo: pico acima de mean + ZSCORE * std indica
-# periodicidade introduzida por convolução de rede neural.
+# CNN upsampling periodicity threshold: peak above mean + ZSCORE * std flags
+# structured periodicity in the noise residual.
 SPECTRAL_PEAK_ZSCORE   = 4.0
-SPECTRAL_PEAK_MIN      = 10   # número mínimo de picos para considerar periódico
+SPECTRAL_PEAK_MIN      = 10
 
 
 # ---------------------------------------------------------------------------
-# 1. Carregamento
+# Loading
 # ---------------------------------------------------------------------------
 
 def _load_gray_float(image: Image.Image) -> np.ndarray:
-    """Converte PIL Image para float32 em escala de cinza [0, 255]."""
     return np.array(image.convert('L'), dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
-# 2. PRNU — Resíduo Wavelet
+# PRNU — Wavelet residual
 # ---------------------------------------------------------------------------
 
 def _extract_prnu_residual(
@@ -120,39 +102,38 @@ def _extract_prnu_residual(
     level:   int = 2,
 ) -> np.ndarray:
     """
-    Extrai o resíduo PRNU por decomposição Wavelet (método Lukas et al. 2006).
+    Extracts the PRNU residual via wavelet decomposition (Lukas et al. 2006).
 
-    Decompõe a imagem, zera todos os sub-bandas de detalhe (retendo apenas
-    a aproximação cA), reconstrói a versão "limpa" por aproximação de baixa
-    frequência e subtrai da original.
+    All detail subbands are zeroed, retaining only the approximation cA.
+    Reconstructing from cA alone yields a low-frequency "clean" version;
+    subtracting it from the original isolates sensor noise + PRNU + processing artifacts.
 
-    O resíduo contém: ruído de sensor + PRNU + artefatos de processamento.
-    Câmeras reais têm PRNU com variância na faixa [PRNU_VAR_LOW, PRNU_VAR_HIGH].
-    Imagens sintéticas têm variância muito abaixo desse intervalo.
+    Real cameras produce PRNU residuals with variance in [PRNU_VAR_LOW, PRNU_VAR_HIGH].
+    Synthetic images fall well below this range — generative models don't simulate
+    sensor-level noise structure.
 
     Args:
-        gray:    Array float32 (H, W).
-        wavelet: Família wavelet (db8 = Daubechies 8, padrão Lukas et al.).
-        level:   Níveis de decomposição.
+        gray:    float32 array (H, W).
+        wavelet: Wavelet family — db8 (Daubechies 8) is the Lukas et al. default.
+        level:   Decomposition levels.
     """
     coeffs          = pywt.wavedec2(gray, wavelet, level=level)
     coeffs_filtered = [coeffs[0]] + [(None, None, None)] * level
     img_smooth      = pywt.waverec2(coeffs_filtered, wavelet)
 
-    # waverec2 pode alterar dimensões por padding — alinha com resize
     img_smooth = cv2.resize(img_smooth, (gray.shape[1], gray.shape[0]))
     return gray - img_smooth.astype(np.float32)
 
 
 def _analyze_prnu(residual: np.ndarray) -> dict:
     """
-    Analisa estatisticamente o resíduo PRNU.
+    Statistical analysis of the PRNU residual.
 
-    Score de anomalia:
-      - Variância muito baixa → ausência de ruído de câmera (sintético)
-      - Kurtosis fora da faixa natural → estrutura de ruído atípica
+    Anomaly signal:
+      - Very low variance → absent camera noise (synthetic origin)
+      - Kurtosis outside the natural range → atypical noise distribution
 
-    Returns dict com: variance, std, kurtosis, skewness, var_score,
+    Returns dict with: variance, std, kurtosis, skewness, var_score,
                       kurt_anomaly, prnu_score.
     """
     flat = residual.ravel()
@@ -161,7 +142,7 @@ def _analyze_prnu(residual: np.ndarray) -> dict:
     kurt = float(stats.kurtosis(flat, fisher=False))
     skew = float(stats.skew(flat))
 
-    # Score de variância: 1.0 quando var ≤ LOW (ausência de ruído)
+    # Score is 1.0 when var ≤ PRNU_VAR_LOW (noise absent), falls to 0 at PRNU_VAR_HIGH
     var_score = float(np.clip(
         1.0 - (var - PRNU_VAR_LOW) / (PRNU_VAR_HIGH - PRNU_VAR_LOW),
         0.0, 1.0,
@@ -193,17 +174,16 @@ def _analyze_prnu(residual: np.ndarray) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 3. SRM — Resíduo Laplaciano
+# SRM — Laplacian residual
 # ---------------------------------------------------------------------------
 
 def _extract_srm_residual(gray: np.ndarray) -> np.ndarray:
     """
-    Extrai resíduo SRM via filtro Laplaciano de 2ª ordem.
+    Extracts the SRM residual via second-order Laplacian filter.
 
-    O filtro realça descontinuidades de correlação espacial.
-    Regiões adulteradas ou de origens diferentes apresentam resíduo
-    consistentemente elevado. Truncamento em [-3, 3] segue a convenção
-    SRM clássica (Fridrich & Kodovsky, 2012).
+    The Laplacian amplifies spatial correlation discontinuities. Tampered or
+    multi-origin regions produce a consistently elevated residual. Truncation
+    to [-3, 3] follows the classical SRM convention (Fridrich & Kodovsky, 2012).
     """
     kernel   = np.array([[0, -1, 0], [-1, 4, -1], [0, -1, 0]], dtype=np.float32)
     residual = cv2.filter2D(gray, -1, kernel)
@@ -212,12 +192,12 @@ def _extract_srm_residual(gray: np.ndarray) -> np.ndarray:
 
 def _analyze_srm(residual: np.ndarray) -> dict:
     """
-    Analisa estatisticamente o resíduo SRM.
+    Statistical analysis of the SRM residual.
 
-    Variância elevada indica inconsistências locais (splicing, geração parcial,
-    bordas de composição).
+    Elevated variance signals local inconsistencies: splicing, partial generation,
+    or composition boundaries where correlation structure changes abruptly.
 
-    Returns dict com: variance, std, kurtosis, skewness, srm_score.
+    Returns dict with: variance, std, kurtosis, skewness, srm_score.
     """
     flat = residual.ravel()
     var  = float(np.var(flat))
@@ -237,7 +217,7 @@ def _analyze_srm(residual: np.ndarray) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 4. Uniformidade espacial do ruído (patch-based)
+# Spatial noise uniformity (patch-based)
 # ---------------------------------------------------------------------------
 
 def _compute_spatial_uniformity(
@@ -245,18 +225,17 @@ def _compute_spatial_uniformity(
     patch_size: int = UNIFORMITY_PATCH,
 ) -> dict:
     """
-    Divide o resíduo em patches e mede a consistência da variância local.
+    Measures local variance consistency across non-overlapping patches.
 
-    Câmeras reais apresentam variância de ruído relativamente uniforme em
-    toda a imagem (exceto regiões saturadas ou de sombra extrema).
-    Imagens com splicing ou composição parcial mostram variância muito
-    inconsistente entre regiões.
+    Real cameras produce spatially uniform noise variance (excluding saturated
+    or deep shadow regions). Spliced or composited images show high inter-patch
+    variance inconsistency.
 
-    Métrica de inconsistência: MAD relativo (MAD / mediana).
-    Usa MAD ao invés de CV (std/média) porque é mais robusto a outliers —
-    uma única região de splicing não infla o resultado artificialmente.
+    Inconsistency metric: relative MAD (MAD / median), which is the robust
+    equivalent of CV (std / mean). A single spliced region won't inflate the
+    result the way it would with std-based dispersion.
 
-    Returns dict com: n_patches, mean_patch_var, median_patch_var,
+    Returns dict with: n_patches, mean_patch_var, median_patch_var,
                       mad_relative, uniformity_score.
     """
     h, w       = residual.shape
@@ -279,10 +258,9 @@ def _compute_spatial_uniformity(
     median = float(np.median(arr))
     mad    = float(np.median(np.abs(arr - median)))
 
-    # MAD relativo: MAD / mediana (equivalente ao CV mas robusto)
     mad_relative = float(mad / (median + 1e-9))
 
-    # Score: MAD relativo > 1.0 é muito suspeito; normalizado em [0, 1]
+    # mad_relative > 1.0 is strongly suspicious; score saturates at 1.0
     uniformity_score = float(np.clip(mad_relative / 1.0, 0.0, 1.0))
 
     return {
@@ -295,30 +273,28 @@ def _compute_spatial_uniformity(
 
 
 # ---------------------------------------------------------------------------
-# 5. Análise espectral do resíduo de ruído
+# Spectral analysis of the noise residual
 # ---------------------------------------------------------------------------
 
 def _analyze_residual_spectrum(residual: np.ndarray) -> dict:
     """
-    Analisa o espectro de frequência do RESÍDUO DE RUÍDO PRNU.
+    Analyzes the frequency spectrum of the PRNU NOISE RESIDUAL — not the image.
 
-    *** NÃO CONFUNDIR com fft_analysis.py ***
-    fft_analysis.py analisa o espectro da imagem original para detectar
-    fingerprints de GANs/difusão (desvio de rolloff 1/f).
-    Esta função analisa o espectro do RESÍDUO para detectar periodicidade
-    introduzida por redes convolucionais no padrão de ruído sintético.
+    Real camera noise is approximately white → flat spectrum.
+    CNN upsampling (stride artifacts, transposed convolutions) injects periodicity
+    into the residual, detectable as spectral peaks above the noise floor by z-score.
 
-    Ruído de câmera real é aproximadamente branco → espectro plano.
-    CNNs introduzem periodicidade no resíduo → picos espectrais acima
-    do nível de ruído, detectáveis por Z-score.
+    Each score term is clipped to [0, 1] before combination — prevents either
+    term from dominating when the other is near zero.
 
-    Returns dict com: n_spectral_peaks, has_periodic_pattern,
+    Returns dict with: n_spectral_peaks, has_periodic_pattern,
                       peak_zscore, spectrum_score.
     """
     fft_mag = np.abs(fftpack.fftshift(fftpack.fft2(residual.astype(np.float64))))
     cy, cx  = np.array(fft_mag.shape) // 2
 
-    # Remove DC e vizinhança (componente de baixa frequência dominante)
+    # Zero DC neighborhood — dominant low-frequency component would otherwise
+    # inflate the mean and suppress the z-score of genuine spectral peaks.
     fft_mag[cy - 5:cy + 5, cx - 5:cx + 5] = 0.0
     log_mag  = np.log1p(fft_mag)
 
@@ -331,7 +307,6 @@ def _analyze_residual_spectrum(residual: np.ndarray) -> dict:
     max_val     = float(np.max(log_mag))
     peak_zscore = float((max_val - mean_val) / (std_val + 1e-9))
 
-    # Clipping por componente: cada termo limitado a [0, 1] antes da combinação
     term_peaks   = float(np.clip(n_peaks / (SPECTRAL_PEAK_MIN * 5.0), 0.0, 1.0))
     term_zscore  = float(np.clip(
         (peak_zscore - SPECTRAL_PEAK_ZSCORE) / SPECTRAL_PEAK_ZSCORE,
@@ -344,12 +319,12 @@ def _analyze_residual_spectrum(residual: np.ndarray) -> dict:
         'has_periodic_pattern': has_periodic,
         'peak_zscore':          round(peak_zscore, 4),
         'spectrum_score':       round(spectrum_score, 4),
-        '_log_spectrum':        log_mag,   # (H, W) float64, prefixo _ = uso interno
+        '_log_spectrum':        log_mag,   # (H, W) float64, _ prefix = internal use only
     }
 
 
 # ---------------------------------------------------------------------------
-# 6. Score final do módulo
+# Module score
 # ---------------------------------------------------------------------------
 
 def _compute_module_score(
@@ -360,16 +335,16 @@ def _compute_module_score(
     is_compressed: bool,
 ) -> tuple[float, float]:
     """
-    Combina os sub-scores em score final (0=real, 1=sintético) e confiança.
+    Weighted combination of sub-scores into final score (0=real, 1=synthetic).
 
-    Pesos nominais:
-      - prnu_score:        0.35
-      - srm_score:         0.25
-      - uniformity_score:  0.25
-      - spectrum_score:    0.15
+    Weights:
+      prnu_score        0.35
+      srm_score         0.25
+      uniformity_score  0.25
+      spectrum_score    0.15
 
-    Confiança: reduzida para imagens fortemente comprimidas, pois
-    JPEG destrói parte do sinal de ruído que esses métodos dependem.
+    Confidence is reduced for heavily compressed images — JPEG quantization
+    destroys part of the noise signal these methods depend on.
     """
     score = float(np.clip(
         0.35 * prnu['prnu_score'] +
@@ -384,7 +359,7 @@ def _compute_module_score(
 
 
 # ---------------------------------------------------------------------------
-# 7. Ponto de entrada principal
+# Entry point
 # ---------------------------------------------------------------------------
 
 def analyze_noise(
@@ -392,15 +367,13 @@ def analyze_noise(
     assessment: Optional[dict] = None,
 ) -> dict:
     """
-    Ponto de entrada do módulo de análise de ruído.
+    Module entry point. If `assessment` (dict from assess_input()) is provided:
+      - Checks activation in assessment['active_modules'].
+      - Inherits ensemble_weight from assessment['module_weights']['noise_srm'].
+      - Uses is_heavily_compressed to calibrate confidence.
+      - Emits warnings for screenshot, resampling, and 4:2:0 chroma.
 
-    Se `assessment` (dict de assess_input()) for fornecido:
-      - Verifica se o módulo está ativo em assessment['active_modules'].
-      - Herda ensemble_weight de assessment['module_weights']['noise_srm'].
-      - Usa is_heavily_compressed para calibrar confiança.
-      - Emite warnings para screenshot, resampling e chroma 4:2:0.
-
-    Returns dict compatível com o contrato do Ensemble Layer.
+    Returns a dict compatible with the Ensemble Layer contract.
     """
     module_warnings: list[str] = []
     ensemble_weight = 1.0
@@ -416,26 +389,26 @@ def analyze_noise(
                 'ensemble_weight': 0.0,
                 'features':        {},
                 'visualizations':  {},
-                'warnings':        ['Módulo noise_srm desativado pelo input_assessment.'],
+                'warnings':        ['noise_srm module disabled by input_assessment.'],
             }
         ensemble_weight = assessment.get('module_weights', {}).get('noise_srm', 1.0)
         is_compressed   = bool(assessment.get('is_heavily_compressed', False))
 
         if assessment.get('is_screenshot'):
             module_warnings.append(
-                'Screenshot detectado — resíduo PRNU não reflete ruído de câmera real; '
-                'sinal de PRNU inválido para este tipo de imagem.'
+                'Screenshot detected — PRNU residual does not reflect real camera noise; '
+                'PRNU signal is invalid for this image type.'
             )
         if assessment.get('is_resampled'):
             module_warnings.append(
-                'Resampling detectado — interpolação bilinear/bicúbica introduz '
-                'correlações no resíduo wavelet que podem mascarar o sinal de PRNU.'
+                'Resampling detected — bilinear/bicubic interpolation introduces '
+                'correlations in the wavelet residual that can mask the PRNU signal.'
             )
         chroma = assessment.get('chroma', {})
         if chroma.get('code') == 2:   # 4:2:0
             module_warnings.append(
-                'Chroma subsampling 4:2:0 — downsampling de croma introduz '
-                'artefatos de grid no resíduo SRM; score de SRM pode ser inflado.'
+                'Chroma subsampling 4:2:0 — chroma downsampling introduces grid '
+                'artifacts in the SRM residual; SRM score may be inflated.'
             )
 
     gray = _load_gray_float(image)
@@ -476,11 +449,11 @@ def analyze_noise(
 
 
 # ---------------------------------------------------------------------------
-# Helpers de visualização
+# Visualization helpers
 # ---------------------------------------------------------------------------
 
 def plot_residuals(image: Image.Image, result: dict):
-    """Plota imagem original, resíduo PRNU e resíduo SRM lado a lado."""
+    """Original image, PRNU residual, and SRM residual side by side."""
     import matplotlib.pyplot as plt
 
     gray          = _load_gray_float(image)
@@ -492,9 +465,9 @@ def plot_residuals(image: Image.Image, result: dict):
 
     fig, axes = plt.subplots(1, 3, figsize=(16, 5))
     data = [
-        (gray,          'Imagem Original',                  'gray'),
-        (prnu_residual, f'Resíduo PRNU (var={prnu_var:.2f})', 'gray'),
-        (srm_residual,  f'Resíduo SRM (var={srm_var:.2f})',   'RdBu_r'),
+        (gray,          'Original Image',                     'gray'),
+        (prnu_residual, f'PRNU Residual (var={prnu_var:.2f})', 'gray'),
+        (srm_residual,  f'SRM Residual (var={srm_var:.2f})',   'RdBu_r'),
     ]
     for ax, (arr, title, cmap) in zip(axes, data):
         ax.imshow(arr, cmap=cmap)
@@ -506,12 +479,12 @@ def plot_residuals(image: Image.Image, result: dict):
 
 
 def plot_spectrum(result: dict):
-    """Plota o espectro logarítmico do resíduo PRNU com indicador de picos."""
+    """Log-magnitude spectrum of the PRNU residual with peak indicators."""
     import matplotlib.pyplot as plt
 
     log_spec = result['visualizations'].get('log_spectrum')
     if log_spec is None:
-        print('Espectro não disponível.')
+        print('Spectrum not available.')
         return
 
     spec_feat = result['features']['spectrum']
@@ -519,9 +492,9 @@ def plot_spectrum(result: dict):
     plt.imshow(log_spec, cmap='inferno')
     plt.colorbar(label='log(1 + |FFT|)')
     plt.title(
-        f"Espectro do Resíduo PRNU  |  "
-        f"picos={spec_feat['n_spectral_peaks']}  "
-        f"periódico={spec_feat['has_periodic_pattern']}  "
+        f"PRNU Residual Spectrum  |  "
+        f"peaks={spec_feat['n_spectral_peaks']}  "
+        f"periodic={spec_feat['has_periodic_pattern']}  "
         f"zscore={spec_feat['peak_zscore']:.2f}"
     )
     plt.axis('off')
@@ -530,12 +503,12 @@ def plot_spectrum(result: dict):
 
 
 def plot_noise_uniformity(result: dict):
-    """Plota histograma das variâncias de patch com indicador de MAD relativo."""
+    """Patch variance histogram with relative MAD indicator."""
     import matplotlib.pyplot as plt
 
     prnu_residual = result['visualizations'].get('prnu_residual')
     if prnu_residual is None:
-        print('Resíduo PRNU não disponível.')
+        print('PRNU residual not available.')
         return
 
     h, w = prnu_residual.shape
@@ -552,10 +525,10 @@ def plot_noise_uniformity(result: dict):
 
     plt.figure(figsize=(9, 4))
     plt.hist(variances, bins=40, color='teal', alpha=0.8, edgecolor='white')
-    plt.axvline(median_var, color='orange', linestyle='--', label=f'Mediana={median_var:.2f}')
-    plt.title(f'Variância de Ruído por Patch  |  MAD relativo={mad_rel:.4f}')
-    plt.xlabel('Variância do Resíduo PRNU')
-    plt.ylabel('Contagem de Patches')
+    plt.axvline(median_var, color='orange', linestyle='--', label=f'Median={median_var:.2f}')
+    plt.title(f'Noise Variance per Patch  |  relative MAD={mad_rel:.4f}')
+    plt.xlabel('PRNU Residual Variance')
+    plt.ylabel('Patch Count')
     plt.legend()
     plt.grid(alpha=0.3)
     plt.tight_layout()
@@ -563,7 +536,7 @@ def plot_noise_uniformity(result: dict):
 
 
 # ---------------------------------------------------------------------------
-# CLI standalone
+# CLI
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
@@ -574,8 +547,8 @@ if __name__ == '__main__':
         description='TrueFrame — Noise Residual Analysis Module (PRNU + SRM)',
         formatter_class=argparse.RawTextHelpFormatter,
     )
-    parser.add_argument('image', help='Caminho para a imagem a analisar.')
-    parser.add_argument('--plot', action='store_true', help='Exibe plots de visualização.')
+    parser.add_argument('image', help='Path to the image to analyze.')
+    parser.add_argument('--plot', action='store_true', help='Display visualization plots.')
     args = parser.parse_args()
 
     img    = Image.open(args.image)

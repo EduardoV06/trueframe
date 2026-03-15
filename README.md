@@ -175,7 +175,7 @@ Primary evaluation metric: **AUC-ROC**. Secondary metrics: F1-score, and cross-g
 
 ### Phase 1 — Core Engine (current)
 - [X] Input assessment module
-- [ ] FFT analysis module
+- [X] FFT analysis module
 - [X] Noise / SRM analysis module
 - [X] DCT block analysis module
 - [ ] EXIF forensics module

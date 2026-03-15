@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-# scripts/download_models.py  (ou trueframe/download_models.py)
+# scripts/download_models.py
 #
-# Baixa os modelos pré-treinados necessários para o TrueFrame.
+# Downloads pretrained models required by TrueFrame.
 #
-# BRISQUE : allmodel + allrange  (LibSVM format, UT Austin)
-# NIQE    : niqe_model_release.mat (scipy .mat format)
+# BRISQUE : allmodel + allrange  (LibSVM format, UT Austin LIVE lab)
+# NIQE    : niqe_model_release.mat (scipy .mat format, Bovik group)
 #
-# Uso:
+# Usage:
 #   python download_models.py
-#   python download_models.py --models-dir /caminho/customizado
+#   python download_models.py --models-dir /custom/path
 
 from __future__ import annotations
 
@@ -22,30 +22,27 @@ from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
-# Configuração
+# Configuration
 # ---------------------------------------------------------------------------
 
 DEFAULT_MODELS_DIR = Path(__file__).parent / "models"
 
-# BRISQUE: zip oficial do UT Austin LIVE lab
 BRISQUE_ZIP_URL = (
     "http://live.ece.utexas.edu/research/quality/BRISQUE_release.zip"
 )
 
-# Nomes dos arquivos dentro do zip que nos interessam
 BRISQUE_FILES_IN_ZIP = {
-    "allmodel": "allmodel",   # zip_path → nome_destino
+    "allmodel": "allmodel",
     "allrange": "allrange",
 }
 
-# NIQE: repositório do grupo Bovik no GitHub
 NIQE_MAT_URL = (
     "https://raw.githubusercontent.com/csjunxu/Bovik_NIQE_SPL2013"
     "/master/modelparameters.mat"
 )
 NIQE_DEST_NAME = "niqe_model_release.mat"
 
-# Mirror do BRISQUE no GitHub (caso o link do UT Austin esteja fora)
+# Individual file mirrors used as fallback when the UT Austin zip is unavailable.
 BRISQUE_GITHUB_MIRRORS = {
     "allmodel": (
         "https://raw.githubusercontent.com/dsoellinger/blind_image_quality_toolbox"
@@ -63,39 +60,38 @@ BRISQUE_GITHUB_MIRRORS = {
 # ---------------------------------------------------------------------------
 
 def _download_bytes(url: str, label: str) -> bytes:
-    """Baixa uma URL e retorna os bytes. Mostra progresso simples."""
-    print(f"  Baixando {label}...")
+    print(f"  Downloading {label}...")
     print(f"  URL: {url}")
     try:
         with urllib.request.urlopen(url, timeout=30) as resp:
             total = resp.headers.get("Content-Length")
             data  = resp.read()
         kb = len(data) / 1024
-        print(f"  ✓ {kb:.1f} KB recebidos")
+        print(f"  ✓ {kb:.1f} KB received")
         return data
     except Exception as e:
-        raise RuntimeError(f"Falha ao baixar {url}: {e}") from e
+        raise RuntimeError(f"Failed to download {url}: {e}") from e
 
 
 def _save(data: bytes, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
-    print(f"  ✓ Salvo em {dest}")
+    print(f"  ✓ Saved to {dest}")
 
 
 # ---------------------------------------------------------------------------
-# Download BRISQUE
+# BRISQUE download
 # ---------------------------------------------------------------------------
 
 def download_brisque(models_dir: Path) -> bool:
     """
-    Baixa allmodel e allrange do BRISQUE.
+    Downloads allmodel and allrange for BRISQUE.
 
-    Estratégia:
-      1. Tenta o zip oficial do UT Austin (extrai só os 2 arquivos)
-      2. Se falhar, tenta os mirrors individuais do GitHub
+    Strategy:
+      1. Try the official UT Austin zip — extract only the two required files.
+      2. Fall back to individual GitHub mirrors if the zip is unavailable.
 
-    Returns True se bem-sucedido.
+    Returns True on success.
     """
     needed = {
         name: models_dir / dest
@@ -105,73 +101,72 @@ def download_brisque(models_dir: Path) -> bool:
     already = {n: p for n, p in needed.items() if p.exists()}
     if len(already) == len(needed):
         for name, path in needed.items():
-            print(f"  {name} já presente em {path}, pulando.")
+            print(f"  {name} already present at {path}, skipping.")
         return True
 
     missing = [n for n in needed if n not in already]
-    print(f"\n[BRISQUE] Arquivos ausentes: {missing}")
+    print(f"\n[BRISQUE] Missing files: {missing}")
 
-    # --- Estratégia 1: zip oficial ---
+    # --- Strategy 1: official zip ---
     try:
         zip_data = _download_bytes(BRISQUE_ZIP_URL, "BRISQUE_release.zip")
         with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
-            # Lista o conteúdo para debug
             names_in_zip = zf.namelist()
-            print(f"  Conteúdo do zip: {names_in_zip}")
+            print(f"  Zip contents: {names_in_zip}")
 
             for zip_name, dest_name in BRISQUE_FILES_IN_ZIP.items():
                 dest_path = needed[zip_name]
                 if dest_path.exists():
-                    print(f"  {zip_name} já presente, pulando.")
+                    print(f"  {zip_name} already present, skipping.")
                     continue
 
-                # Procura o arquivo no zip (pode estar em subpasta)
+                # File may be nested in a subdirectory inside the zip
                 candidates = [n for n in names_in_zip
                               if n.endswith(zip_name) or n.split('/')[-1] == zip_name]
 
                 if not candidates:
                     raise FileNotFoundError(
-                        f"'{zip_name}' não encontrado no zip. "
-                        f"Conteúdo: {names_in_zip}"
+                        f"'{zip_name}' not found in zip. "
+                        f"Contents: {names_in_zip}"
                     )
 
                 zip_entry = candidates[0]
-                print(f"  Extraindo {zip_entry} → {dest_path.name}")
+                print(f"  Extracting {zip_entry} → {dest_path.name}")
                 file_bytes = zf.read(zip_entry)
                 _save(file_bytes, dest_path)
 
-        print("  ✓ BRISQUE baixado via zip oficial.")
+        print("  ✓ BRISQUE downloaded via official zip.")
         return True
 
     except Exception as e:
-        print(f"  ✗ Zip oficial falhou: {e}")
-        print("  Tentando mirrors do GitHub...")
+        print(f"  ✗ Official zip failed: {e}")
+        print("  Trying GitHub mirrors...")
 
-    # --- Estratégia 2: mirrors individuais do GitHub ---
+    # --- Strategy 2: individual GitHub mirrors ---
     success = True
     for name, url in BRISQUE_GITHUB_MIRRORS.items():
         dest_path = needed[name]
         if dest_path.exists():
-            print(f"  {name} já presente, pulando.")
+            print(f"  {name} already present, skipping.")
             continue
         try:
             data = _download_bytes(url, name)
             _save(data, dest_path)
         except Exception as e:
-            print(f"  ✗ Mirror falhou para {name}: {e}")
+            print(f"  ✗ Mirror failed for {name}: {e}")
             success = False
 
     return success
 
 
 # ---------------------------------------------------------------------------
-# Download NIQE
+# NIQE download
 # ---------------------------------------------------------------------------
 
 def download_niqe(models_dir: Path) -> bool:
     dest = models_dir / NIQE_DEST_NAME
     if dest.exists():
-        print(f"\n[NIQE] {NIQE_DEST_NAME} já presente, pulando.")
+        print(f"\n[NIQE] {NIQE_DEST_NAME} already present, skipping.")
         return True
 
     print("\n[NIQE]")
@@ -180,16 +175,16 @@ def download_niqe(models_dir: Path) -> bool:
         _save(data, dest)
         return True
     except Exception as e:
-        print(f"  ✗ Falha: {e}")
+        print(f"  ✗ Failed: {e}")
         return False
 
 
 # ---------------------------------------------------------------------------
-# Verificação pós-download
+# Post-download verification
 # ---------------------------------------------------------------------------
 
 def verify_models(models_dir: Path) -> None:
-    print("\n[Verificação]")
+    print("\n[Verification]")
     expected = ["allmodel", "allrange", NIQE_DEST_NAME]
     all_ok = True
     for name in expected:
@@ -198,16 +193,16 @@ def verify_models(models_dir: Path) -> None:
             kb = path.stat().st_size / 1024
             print(f"  ✓ {name} ({kb:.1f} KB)")
         else:
-            print(f"  ✗ {name} — NÃO ENCONTRADO")
+            print(f"  ✗ {name} — NOT FOUND")
             all_ok = False
 
     if all_ok:
-        print("\nTodos os modelos prontos. Uso no código:")
+        print("\nAll models ready. Usage:")
         print(f"""
   from trueframe.pipeline.input_assessment import assess_input
   from PIL import Image
 
-  img = Image.open("foto.jpg")
+  img = Image.open("photo.jpg")
   result = assess_input(
       img,
       brisque_model_path="{models_dir / 'allmodel'}",
@@ -216,11 +211,11 @@ def verify_models(models_dir: Path) -> None:
   )
 """)
     else:
-        print("\n⚠ Alguns modelos estão faltando. Veja os erros acima.")
-        print("  Você pode baixar manualmente em:")
+        print("\n⚠ Some models are missing. See errors above.")
+        print("  Manual download:")
         print(f"    BRISQUE: {BRISQUE_ZIP_URL}")
         print(f"    NIQE:    {NIQE_MAT_URL}")
-        print(f"  E colocar allmodel, allrange e {NIQE_DEST_NAME} em: {models_dir}")
+        print(f"  Place allmodel, allrange and {NIQE_DEST_NAME} in: {models_dir}")
 
 
 # ---------------------------------------------------------------------------
@@ -229,27 +224,27 @@ def verify_models(models_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Baixa os modelos pré-treinados do TrueFrame."
+        description="Download TrueFrame pretrained models."
     )
     parser.add_argument(
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help=f"Diretório de destino dos modelos (default: {DEFAULT_MODELS_DIR})",
+        help=f"Destination directory (default: {DEFAULT_MODELS_DIR})",
     )
     parser.add_argument(
         "--brisque-only", action="store_true",
-        help="Baixa apenas o BRISQUE"
+        help="Download BRISQUE only"
     )
     parser.add_argument(
         "--niqe-only", action="store_true",
-        help="Baixa apenas o NIQE"
+        help="Download NIQE only"
     )
     args = parser.parse_args()
 
     models_dir: Path = args.models_dir
     models_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Diretório de modelos: {models_dir}\n")
+    print(f"Models directory: {models_dir}\n")
 
     ok = True
 
