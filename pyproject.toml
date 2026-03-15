@@ -1,0 +1,176 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "trueframe"
+version = "0.1.0"
+description = "Open-source engine for detecting AI-generated images through a multi-layered forensic pipeline."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+
+authors = [
+  { name = "Eduardo", email = "" }
+]
+
+keywords = [
+  "ai-detection", "image-forensics", "deepfake", "generative-ai",
+  "fft", "dct", "prnu", "exif", "computer-vision"
+]
+
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Image Recognition",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# ---------------------------------------------------------------------------
+# Core dependencies — Phase 1 (classical pipeline)
+# ---------------------------------------------------------------------------
+dependencies = [
+  # Numerical & signal processing
+  "numpy>=1.24",
+  "scipy>=1.11",
+
+  # Image I/O & processing
+  "Pillow>=10.0",
+  "opencv-python>=4.8",
+
+  # Wavelet (noise_analysis PRNU)
+  "PyWavelets>=1.4",
+
+  # Scikit-image (DCT block analysis)
+  "scikit-image>=0.21",
+
+  # EXIF parsing (exif_forensics — supplement to Pillow)
+  "piexif>=1.1",
+]
+
+[project.optional-dependencies]
+# ---------------------------------------------------------------------------
+# Deep learning — Phase 1 (EfficientNet baseline)
+# Separated: heavy install, CUDA-dependent, not required for classical pipeline
+# ---------------------------------------------------------------------------
+dl = [
+  "torch>=2.1",
+  "torchvision>=0.16",
+  "transformers>=4.36",      # ViT backbone (Phase 2)
+  "timm>=0.9",               # EfficientNet-B4 weights
+  "accelerate>=0.25",        # HuggingFace training utilities
+]
+
+# ---------------------------------------------------------------------------
+# Face geometry — Phase 2
+# ---------------------------------------------------------------------------
+face = [
+  "mediapipe>=0.10",
+]
+
+# ---------------------------------------------------------------------------
+# C2PA verification — Phase 2
+# ---------------------------------------------------------------------------
+c2pa = [
+  "c2pa-python>=0.4",
+]
+
+# ---------------------------------------------------------------------------
+# Social media fetcher — Phase 2
+# ---------------------------------------------------------------------------
+fetcher = [
+  "httpx>=0.26",
+  "instaloader>=4.10",
+  "gallery-dl>=1.26",
+]
+
+# ---------------------------------------------------------------------------
+# UI — Phase 2
+# ---------------------------------------------------------------------------
+ui = [
+  "streamlit>=1.30",
+]
+
+# ---------------------------------------------------------------------------
+# API — Phase 3
+# ---------------------------------------------------------------------------
+api = [
+  "fastapi>=0.109",
+  "uvicorn[standard]>=0.27",
+]
+
+# ---------------------------------------------------------------------------
+# Ensemble meta-model
+# ---------------------------------------------------------------------------
+ensemble = [
+  "scikit-learn>=1.3",
+  "xgboost>=2.0",
+]
+
+# ---------------------------------------------------------------------------
+# Development & testing
+# ---------------------------------------------------------------------------
+dev = [
+  "pytest>=7.4",
+  "pytest-cov>=4.1",
+  "ruff>=0.1",               # linter + formatter
+  "mypy>=1.7",
+  "ipykernel>=6.27",         # notebooks
+  "matplotlib>=3.8",         # visualizations (dev only — not required by pipeline)
+  "jupyter>=1.0",
+]
+
+# Full install (except CUDA-dependent DL)
+all = [
+  "trueframe[face,c2pa,fetcher,ui,api,ensemble,dev]"
+]
+
+[project.scripts]
+trueframe = "trueframe.cli:main"
+
+[project.urls]
+Repository = "https://github.com/yourusername/trueframe"
+Issues     = "https://github.com/yourusername/trueframe/issues"
+
+# ---------------------------------------------------------------------------
+# Package discovery
+# ---------------------------------------------------------------------------
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["trueframe*"]
+
+[tool.setuptools.package-data]
+trueframe = ["models/.gitkeep"]
+
+# ---------------------------------------------------------------------------
+# Ruff (linter)
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length    = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select  = ["E", "F", "W", "I"]
+ignore  = ["E501"]   # line length handled by formatter
+
+# ---------------------------------------------------------------------------
+# Mypy
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version         = "3.10"
+ignore_missing_imports = true
+warn_return_any        = false
+
+# ---------------------------------------------------------------------------
+# Pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths    = ["tests"]
+python_files = ["test_*.py"]
+addopts      = "-v --tb=short"
