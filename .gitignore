@@ -91,7 +91,7 @@ notebooks/**/*.ipynb
 # ---------------------------------------------------------------------------
 # Dados — os próprios datasets não são versionados
 # ---------------------------------------------------------------------------
-data/
+data/*
 !data/.gitkeep
 !data/download_*.py
 !data/README.md

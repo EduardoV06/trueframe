@@ -37,6 +37,11 @@ from scipy import stats
 from skimage.util import view_as_blocks
 from skimage.measure import shannon_entropy
 
+try:
+    from .common import load_gray_float
+except ImportError:  # direct script execution
+    from common import load_gray_float  # type: ignore[no-redef]
+
 
 # AC coefficient (0,1) sits at low frequency — sensitive to splicing before texture detail kicks in.
 DEFAULT_COEFF = (0, 1)
@@ -78,8 +83,7 @@ EMD_COEFF_RANGE         = (-128.0, 128.0)
 # Block extraction
 # ---------------------------------------------------------------------------
 
-def _load_gray(image: Image.Image) -> np.ndarray:
-    return np.array(image.convert('L'), dtype=np.float32)
+_load_gray = load_gray_float
 
 
 def _extract_dct_blocks(gray: np.ndarray) -> np.ndarray:

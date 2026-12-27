@@ -46,6 +46,11 @@ from scipy import fftpack
 from scipy import stats as scipy_stats
 from PIL import Image
 
+try:
+    from .common import estimate_jpeg_qfactor, is_jpeg, load_gray_float
+except ImportError:  # direct script execution
+    from common import estimate_jpeg_qfactor, is_jpeg, load_gray_float  # type: ignore[no-redef]
+
 
 # ---------------------------------------------------------------------------
 # Calibrated constants
@@ -96,45 +101,10 @@ QFACTOR_CONFIDENCE_THRESHOLD = 70
 # Utilities
 # ---------------------------------------------------------------------------
 
-def _load_gray_float(image: Image.Image) -> np.ndarray:
-    return np.array(image.convert('L'), dtype=np.float32)
-
-
-def _is_jpeg(image: Image.Image) -> bool:
-    fmt = getattr(image, 'format', None) or ''
-    return fmt.upper() in ('JPEG', 'JPG')
-
-
-def _estimate_jpeg_qfactor(image: Image.Image) -> Optional[int]:
-    """
-    Estimates Q-factor directly from the image's DQT table.
-    Inverts the JPEG standard quantization formula: s = median(luma / std50) * 50,
-    then maps s to Q via the piecewise inverse of the libjpeg scaling function.
-    """
-    qt = getattr(image, 'quantization', None)
-    if not qt:
-        return None
-
-    luma  = np.array(list(qt[0]), dtype=np.float64)
-    std50 = np.array([
-        16, 11, 10, 16, 24, 40, 51, 61,
-        12, 12, 14, 19, 26, 58, 60, 55,
-        14, 13, 16, 24, 40, 57, 69, 56,
-        14, 17, 22, 29, 51, 87, 80, 62,
-        18, 22, 37, 56, 68, 109, 103, 77,
-        24, 35, 55, 64, 81, 104, 113, 92,
-        49, 64, 78, 87, 103, 121, 120, 101,
-        72, 92, 95, 98, 112, 100, 103, 99,
-    ], dtype=np.float64)
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        ratios = np.where(std50 > 0, luma / std50, 1.0)
-
-    s = float(np.median(ratios) * 50.0)
-    if   s <= 1.0:  q = 100
-    elif s < 50.0:  q = int(round(50.0 / s * 50.0))
-    else:           q = int(round(100.0 - s / 2.0))
-    return int(np.clip(q, 0, 100))
+# Backwards-compatible aliases (shared implementations live in common.py)
+_load_gray_float = load_gray_float
+_is_jpeg = is_jpeg
+_estimate_jpeg_qfactor = estimate_jpeg_qfactor
 
 
 def _compute_psd(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, int]:

@@ -1,0 +1,2 @@
+relative_path,provider,category,prompt_id,prompt,generator_version,generated_at,settings,notes
+adobe-firefly/documents_text/P19_01.png,adobe-firefly,documents_text,P19,"A phone photo of a fictional café menu card on a wooden table, legible printed headings for coffee and pastries, slightly skewed perspective, realistic paper texture, small crumbs nearby.",firefly-image-model-4,2026-12-27,"aspect=1:1; style=photo","Example row — replace with your files"

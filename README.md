@@ -14,19 +14,21 @@ The rapid evolution of generative models — Stable Diffusion, Midjourney, DALL-
 
 TrueFrame addresses this by combining multiple independent forensic techniques into a single, transparent, and extensible analysis engine. Rather than relying on a single black-box model, TrueFrame layers classical signal processing, deep learning, and metadata forensics to produce a verdict with explainability — you know *why* an image was flagged, not just *that* it was flagged.
 
-The project is fully open-source, locally runnable, and built to be auditable. No image is sent to external services unless the user explicitly provides a social media URL.
+The project is fully open-source, locally runnable, and built to be auditable. Phase 1 analyzes local files (or in-memory `PIL.Image` objects) and never uploads them; social-media URL fetching is planned for Phase 2.
 
 ---
 
 ## Core Features
 
-- Multi-technique forensic pipeline (classical + deep learning + metadata)
-- Automatic input quality assessment (detects screenshots, recompressed images)
-- Social media URL fetcher (Instagram, X/Twitter, Facebook, Reddit, Pinterest)
-- Per-technique confidence scores with ensemble final verdict
-- Explainability output: visual heatmaps, frequency spectra, noise residuals
-- Fully local execution — no cloud dependency for core analysis
-- CLI interface (Phase 1), Streamlit UI (Phase 2), public web app (Phase 3)
+- Multi-technique forensic pipeline: FFT, noise/SRM, DCT, EXIF forensics and an optional deep-learning classifier
+- Automatic input quality assessment (detects screenshots, resampled and heavily recompressed images, reports JPEG Q-factor only when a real JPEG quantization table exists)
+- Rule-based ensemble with per-module confidence, automatic weight renormalization and a five-level verdict
+- Explainable output: per-module diagnostics and human-readable reasoning; raw visualization arrays are available in the Python API
+- Fully local execution — no network calls during analysis
+- CLI interface for local files (`trueframe analyze ...`, `--report` for JSON)
+- Evaluation utilities (`scripts/evaluate.py`, `trueframe/evaluation.py`) and a deep-learning fine-tuning script
+- Reproducible dataset tooling: JSONL manifests, grouped splits, near-duplicate checks, metadata-stripped normalization, social-copy derivation and optional small public-subset fetchers
+- Streamlit UI, URL fetcher and public web app are planned for later phases
 
 ---
 
@@ -68,7 +70,9 @@ Input (file or URL)
               └─────────────────────┘
 ```
 
-Modules are **automatically enabled or disabled** based on input quality. If TrueFrame detects that an image is a screenshot or heavily recompressed, it disables techniques that depend on signal integrity (EXIF, noise residuals) and increases the weight of the deep learning model accordingly.
+Modules are **automatically enabled or disabled** and re-weighted based on input quality. For example, screenshots disable EXIF and SRM, heavily compressed JPEGs disable SRM, and resampled images reduce FFT/SRM weights. If a module is unavailable (no trained deep-learning checkpoint, or ExifTool not installed for the full metadata tree), its result is reported as disabled and the ensemble renormalizes the remaining weights automatically instead of inventing a score.
+
+> **Phase 1 status:** the input assessment plus FFT, noise/SRM, DCT, EXIF forensics, rule-based ensemble, CLI and evaluation tooling are implemented and tested. Dataset tooling and the image-generation guide for the next dataset → detector → calibration phases are also implemented (see `docs/PHASE_PLAN.md`); no dataset media or trained detector weights are bundled, and no benchmark numbers are claimed. Face geometry, C2PA verification and the URL fetcher are planned for Phase 2.
 
 ---
 
@@ -96,45 +100,49 @@ Standard JPEG compression operates on 8×8 pixel blocks via Discrete Cosine Tran
 ---
 
 ### 4. EXIF Metadata Forensics
-Photographs taken by real cameras embed rich metadata: camera model, lens, exposure settings, timestamp, GPS coordinates, and software chain. AI-generated images typically have absent, minimal, or internally inconsistent EXIF data. TrueFrame parses the full EXIF tree, checks for expected fields, validates internal consistency (e.g., timestamp vs. GPS), and scores the result.
+Photographs taken by real cameras embed rich metadata: camera model, lens, exposure settings, timestamp, GPS coordinates, and software chain. TrueFrame evaluates metadata in three layers — presence/completeness, physical/internal consistency, and software/provenance chain — and aggregates additive evidence into a score (0.0 = real, 1.0 = synthetic).
 
-**Implementation:** `Pillow` + `piexif` — custom consistency rules, no reimplementation needed.
+Absence of metadata is deliberately treated as a **weak** signal, because social media, messaging apps and screenshots routinely strip it. Stronger signals include contradictory capture timestamps, impossible exposure triangles, 35mm-equivalent/focal-length mismatches, lens focal-range violations, serial-number mismatches, software anachronisms, malformed XMP `PreservedFileName`, AI generator strings in software fields, and Stable Diffusion parameter blocks in PNG `parameters` chunks. Rule weights and rationale live in `exif_guidelines_v2.md`.
+
+**Implementation:** `trueframe/pipeline/exif_forensics.py` uses **ExifTool** (`exiftool -j -a -u -g1`) when installed for the full EXIF/XMP/IPTC/ICC/Maker Notes tree, and falls back to Pillow otherwise or for in-memory images. ExifTool is recommended but optional.
 
 ---
 
 ### 5. Deep Learning Classifier (CNN / ViT)
-The primary learning-based component. A pretrained EfficientNet-B4 or Vision Transformer (ViT-B/16) is fine-tuned on curated real vs. synthetic image datasets. This model captures high-level semantic and textural features that classical methods may miss, and is the most robust module for general-purpose detection.
+The planned learning-based component. `trueframe/pipeline/deep_learning.py` provides an EfficientNet-B4 inference wrapper (PyTorch + `timm`) that loads a fine-tuned checkpoint (`trueframe/models/efficientnet_b4_trueframe.pt` by default). **No trained detector weights are bundled with the repository and nothing is downloaded at runtime.** When PyTorch, `timm` or the checkpoint is missing, the module returns a disabled result with a warning and the ensemble continues with the classical modules.
 
-The model is trained with cross-generator evaluation in mind: it is explicitly tested on generators not seen during training to assess generalization.
+`scripts/train_classifier.py` fine-tunes an EfficientNet-B4 on a user-supplied `real/` vs. `synthetic/` ImageFolder layout and exports a checkpoint compatible with the inference wrapper. Training defaults to ImageNet-pretrained initial weights (network access required on first run); pass `--no-pretrained` to train from scratch offline. No datasets are downloaded by the script.
 
-**Implementation:** PyTorch + HuggingFace Transformers. Transfer learning from pretrained checkpoints.
-
----
-
-### 6. Facial Geometry Inconsistency Detection
-AI-generated faces frequently exhibit subtle geometric anomalies: asymmetric eyes, malformed ears, inconsistent teeth, irregular hairlines, and perspective-breaking artifacts in the background. When TrueFrame detects a face in the image, it activates this module: facial landmarks are extracted and analyzed for geometric consistency.
-
-**Implementation:** MediaPipe Face Mesh for landmark extraction. Custom geometric consistency scoring.
+**Implementation:** PyTorch + `timm` (`pip install -e ".[dl]"`). A ViT alternative backbone is planned for Phase 2.
 
 ---
 
-### 7. C2PA / Content Credentials Verification
-The Coalition for Content Provenance and Authenticity (C2PA) is an industry standard adopted by Adobe, Microsoft, Sony, Nikon, and others. Images signed at capture carry a cryptographically verifiable manifest attesting to their origin. TrueFrame checks for C2PA manifests and, when present, validates the signature chain. This does not directly detect AI generation but positively confirms authenticity when a valid manifest exists.
+### 6. Facial Geometry Inconsistency Detection (Phase 2 — planned)
+AI-generated faces frequently exhibit subtle geometric anomalies: asymmetric eyes, malformed ears, inconsistent teeth, irregular hairlines, and perspective-breaking artifacts in the background. When implemented, this module will activate when a face is detected, extract facial landmarks and analyze geometric consistency.
 
-**Implementation:** `c2pa-python` (official C2PA Python bindings).
+**Status:** not implemented; scheduled for Phase 2 (MediaPipe Face Mesh).
+
+---
+
+### 7. C2PA / Content Credentials Verification (Phase 2 — planned)
+The Coalition for Content Provenance and Authenticity (C2PA) is an industry standard adopted by Adobe, Microsoft, Sony, Nikon, and others. Images signed at capture carry a cryptographically verifiable manifest attesting to their origin. When implemented, TrueFrame will check for C2PA manifests and validate the signature chain.
+
+**Status:** not implemented; scheduled for Phase 2 (`c2pa-python`).
 
 ---
 
 ### 8. Ensemble & Verdict Layer
-Each active module returns a score and a confidence weight. The ensemble layer combines these using a trained meta-model (a lightweight MLP or XGBoost) that learns the optimal weighting across modules for different image types. The final output includes the aggregate score, a verdict (Real / Likely Real / Uncertain / Likely Synthetic / Synthetic), and a per-module breakdown.
+Each active module returns a score (0.0 = real, 1.0 = synthetic), a confidence, and an input-assessment weight. Phase 1 uses a transparent rule-based combination: each module's effective weight is `ensemble_weight × confidence`, disabled modules are skipped, and the remaining weights are renormalized automatically. Agreement between modules adjusts overall confidence, and the report includes a per-module breakdown (score, confidence, normalized weight, contribution, direction) plus an explanation string built from module features.
 
-**Implementation:** Custom — scikit-learn or XGBoost for the meta-model.
+Verdict thresholds: `Real < 0.20`, `Likely Real < 0.40`, `Uncertain 0.40–0.60`, `Likely Synthetic 0.60–0.80`, `Synthetic > 0.80`.
+
+**Implementation:** `trueframe/pipeline/ensemble.py` (NumPy). A learned meta-model (MLP/XGBoost) is planned once calibrated benchmark data is available.
 
 ---
 
-## Social Media URL Fetcher
+## Social Media URL Fetcher (Phase 2 — planned)
 
-TrueFrame includes an optional fetcher module that accepts public social media post URLs and extracts the highest-quality version of the image directly from the source — bypassing the quality loss of screenshots.
+The fetcher module is planned for Phase 2. It will accept public social media post URLs and extract the highest-quality version of the image directly from the source — bypassing the quality loss of screenshots. In Phase 1, passing an HTTP(S) URL to the analyzer or CLI returns a clear "not implemented yet" error; use local files or an in-memory `PIL.Image`.
 
 **Supported platforms (planned):**
 
@@ -156,33 +164,64 @@ When a URL is provided, TrueFrame fetches the image, runs the full analysis pipe
 
 ## Datasets
 
-The following datasets are used for training, fine-tuning, and benchmarking:
+Dataset media, copies and manifests are local research data: they live under
+`data/` and are gitignored. Nothing is downloaded by TrueFrame during analysis,
+and no benchmark results are claimed yet.
 
-| Dataset | Description | Size | Use |
-|---|---|---|---|
-| **CIFAKE** | CIFAR-10 real images vs. Stable Diffusion generated | ~120k | Initial baseline, fast iteration |
-| **ArtiFact** | Real vs. generated by SD, MJ, DALL-E and others | ~2.5M | Primary training set |
-| **GenImage** | ImageNet real vs. 8 different generators | ~1.3M | Cross-generator generalization |
-| **FaceForensics++** | Real vs. deepfake faces (video frames) | ~1.8M frames | Facial module training |
-| **WildFake** | In-the-wild images from social media | Varies | Robustness evaluation |
-| **RAISE** | RAW camera images with full EXIF | ~8k | Noise and EXIF module calibration |
+The dataset phase uses a mix of public research subsets and small manual
+generations:
 
-Primary evaluation metric: **AUC-ROC**. Secondary metrics: F1-score, and cross-generator accuracy (model tested on generators unseen during training) — the most meaningful real-world benchmark.
+| Source | Role | License / notes |
+|---|---|---|
+| **OpenFake v2** (`ComplexDataLab/OpenFake`, Hugging Face) | Bulk training pool + official held-out OOD test split (`core/test`, `reddit/test`) | CC-BY-NC-4.0; provider-specific non-commercial terms apply; keep local |
+| **MLLM-Generated Image Detection Dataset** (`zr-zhang/...`, Hugging Face) | Supplemental hard frontier subset (GPT Image 2, Nano Banana 2, FLUX.2, Qwen Image 2.1) covering texture/structure/hybrid content | Apache-2.0 with a research-only restriction stated by the authors |
+| **Manual generations** (Nano Banana, GPT-Image, FLUX, Adobe Firefly, NightCafe, Perchance, Z-Image Turbo, HF Spaces) | Gap providers, fresh validation and held-out generator families | Subject to each provider's terms; record provenance in the local generation log |
+
+Workflow and phases:
+
+- `docs/PHASE_PLAN.md` — phased implementation plan with review/commit boundaries.
+- `docs/IMAGE_GENERATION_GUIDE.md` — provider priorities, prompt bank, file naming,
+  generation log and holdout rules for manual generation.
+- `data/README.md` — local layout, manifest workflow, split/leakage rules,
+  normalization/social-copy defaults and licensing.
+
+Dataset preparation is handled by `trueframe/datasets.py` and `scripts/dataset.py`
+(`validate`, `stats`, `import-generated`, `normalize`, `split`, `social`, `dedupe`,
+`export`). Optional, capped public-subset fetchers live in
+`scripts/fetch_public_subset.py` (`openfake`, `mllm`). Splits are grouped so
+derived copies never leak across train/validation/calibration/test; social-copy
+variants are generated only from test records.
+
+Primary evaluation metric: **AUC-ROC**, with TPR at low false-positive rates
+(1% / 5%), F1, accuracy, calibration error (Brier/ECE), per-provider/per-category
+slices and cross-generator / social-copy robustness reported separately.
 
 ---
 
 ## Project Roadmap
 
 ### Phase 1 — Core Engine (current)
-- [X] Input assessment module
+- [X] Input assessment module (accurate JPEG Q-factor, format detection, responsible weighting)
 - [X] FFT analysis module
 - [X] Noise / SRM analysis module
 - [X] DCT block analysis module
-- [ ] EXIF forensics module
-- [ ] Deep learning classifier (EfficientNet baseline)
-- [ ] Ensemble layer (rule-based first, learned second)
-- [ ] CLI interface
-- [ ] Evaluation pipeline and benchmarks
+- [X] EXIF forensics module (ExifTool + Pillow fallback, three-layer consistency scoring)
+- [X] Deep learning inference scaffold + training script (graceful fallback when dependencies/checkpoint are absent)
+- [ ] Trained EfficientNet-B4 checkpoint with reported validation metrics (no weights are bundled yet)
+- [X] Rule-based ensemble layer (confidence-weighted, automatic renormalization, explainable breakdown)
+- [ ] Learned ensemble meta-model (pending a calibrated benchmark dataset)
+- [X] CLI interface (local images, human summary and `--report` JSON)
+- [X] Evaluation pipeline and metrics tooling (`scripts/evaluate.py`)
+- [ ] Published benchmark results on a labelled real/synthetic dataset
+
+### Dataset, Detector & Calibration Phases (current work)
+
+Detailed deliverables and commit boundaries are in `docs/PHASE_PLAN.md`.
+
+- [X] Phase 1 (dataset track): dataset tooling, manifest/split/dedup/normalization/social-copy CLI and image-generation guide
+- [ ] Phase 2: lightweight detector benchmark + fine-tuning, batched CPU/MPS/CUDA inference
+- [ ] Phase 3: classical threshold and ensemble calibration on the calibration split
+- [ ] Phase 4: frozen held-out evaluation and documented measured results
 
 ### Phase 2 — Enrichment
 - [ ] Vision Transformer (ViT) alternative backbone
@@ -206,49 +245,55 @@ Primary evaluation metric: **AUC-ROC**. Secondary metrics: F1-score, and cross-g
 | Layer | Technology |
 |---|---|
 | Core language | Python 3.10+ |
-| Deep learning | PyTorch, HuggingFace Transformers |
+| Deep learning (optional) | PyTorch, torchvision, `timm` (Phase 2: ViT alternative) |
 | Classical signal processing | NumPy, SciPy |
 | Image handling | Pillow, OpenCV |
-| Face analysis | MediaPipe |
-| Metadata | piexif |
-| C2PA | c2pa-python |
-| Ensemble / ML utils | scikit-learn, XGBoost |
-| URL fetching | gallery-dl, instaloader, httpx |
+| Metadata | ExifTool (recommended system binary) + Pillow fallback |
+| Face analysis (Phase 2) | MediaPipe |
+| C2PA (Phase 2) | c2pa-python |
+| Ensemble | NumPy rule-based (Phase 2: scikit-learn / XGBoost meta-model) |
+| URL fetching (Phase 2) | gallery-dl, instaloader, httpx |
 | Local UI (Phase 2) | Streamlit |
 | API (Phase 3) | FastAPI |
-| Containerization | Docker |
+| Containerization (Phase 3) | Docker |
 
 ---
 
-## Repository Structure (planned)
+## Repository Structure
 
 ```
 trueframe/
 ├── trueframe/
 │   ├── pipeline/
-│   │   ├── input_assessment.py
+│   │   ├── common.py            ← shared format/Q-factor/EXIF helpers + result contract
+│   │   ├── input_assessment.py  ← quality, screenshot/resampling, module weights
 │   │   ├── fft_analysis.py
 │   │   ├── noise_analysis.py
 │   │   ├── dct_analysis.py
-│   │   ├── exif_forensics.py
-│   │   ├── deep_learning.py
-│   │   ├── face_geometry.py
-│   │   ├── c2pa_verification.py
-│   │   └── ensemble.py
-│   ├── fetcher/
-│   │   ├── base.py
-│   │   ├── instagram.py
-│   │   ├── twitter.py
-│   │   └── generic.py
-│   ├── models/            ← pretrained weights (gitignored, downloaded on setup)
-│   ├── cli.py
-│   └── config.py
-├── notebooks/             ← exploratory analysis and technique validation
-├── data/                  ← dataset download scripts (data itself gitignored)
-├── tests/
-├── app/                   ← Streamlit UI (Phase 2)
-├── api/                   ← FastAPI (Phase 3)
-├── requirements.txt
+│   │   ├── exif_forensics.py    ← ExifTool + Pillow metadata forensics
+│   │   ├── deep_learning.py     ← EfficientNet-B4 inference scaffold (graceful fallback)
+│   │   ├── ensemble.py          ← rule-based ensemble + verdict mapping
+│   │   └── brisque_libsvm.py    ← BRISQUE/NIQE helper implementation
+│   ├── analyzer.py              ← end-to-end orchestrator (file or in-memory image)
+│   ├── cli.py                   ← `trueframe analyze ...`
+│   ├── config.py                ← paths, Phase 1 module list, verdict thresholds
+│   ├── datasets.py              ← manifest schema, splits, dedup, normalization, social copies
+│   ├── evaluation.py            ← ROC-AUC / F1 / accuracy + dataset evaluation
+│   ├── download_models.py       ← optional BRISQUE/NIQE model downloader
+│   └── models/                  ← quality models and optional trained DL checkpoint (gitignored)
+├── scripts/
+│   ├── dataset.py               ← local dataset manifest/derivation CLI
+│   ├── fetch_public_subset.py   ← capped OpenFake/MLLM subset fetchers (optional)
+│   ├── evaluate.py              ← benchmark over labelled real/synthetic folders
+│   └── train_classifier.py      ← EfficientNet-B4 fine-tuning
+├── docs/
+│   ├── PHASE_PLAN.md            ← dataset/detector/calibration phases and commit boundaries
+│   ├── IMAGE_GENERATION_GUIDE.md ← prompt bank and manual generation protocol
+│   └── generation_log_template.csv
+├── notebooks/                   ← exploratory analysis and technique validation
+├── data/                        ← local datasets, manifests and copies (gitignored; see data/README.md)
+├── tests/                       ← pytest suite (generated in-memory fixtures)
+├── exif_guidelines_v2.md        ← EXIF rule weights and rationale
 ├── pyproject.toml
 └── README.md
 ```
@@ -257,23 +302,128 @@ trueframe/
 
 ## Getting Started
 
-> Installation instructions will be added as Phase 1 progresses.
+### Prerequisites
+
+- Python 3.10+
+- Optional but recommended: **ExifTool** for full EXIF/XMP/IPTC/Maker Notes extraction. Without it, the EXIF module falls back to Pillow (limited metadata) and reports a warning.
+  - macOS: `brew install exiftool`
+  - Debian/Ubuntu: `sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl`
+  - Verify: `exiftool -ver`
+
+### Install
 
 ```bash
 git clone https://github.com/yourusername/trueframe.git
 cd trueframe
+
+# Core Phase 1 install
 pip install -e .
+
+# Optional: download BRISQUE/NIQE quality models into trueframe/models/
+# (if absent, input assessment uses documented heuristic fallbacks and warns)
+python -m trueframe.download_models
+
+# Optional: deep-learning dependencies (torch, torchvision, timm, ...)
+pip install -e ".[dl]"
+
+# Optional: dataset fetchers (datasets, huggingface_hub, pyarrow)
+pip install -e ".[data]"
 ```
 
+### Quickstart
+
 ```bash
-# Analyze a local image
+# Analyze a local file (human-readable summary)
 trueframe analyze path/to/image.jpg
 
-# Analyze from a social media URL
-trueframe analyze https://www.instagram.com/p/example/
-
-# Output full per-module report
+# Full JSON report (per-module features, weights, explanation, warnings)
 trueframe analyze path/to/image.jpg --report
+
+# If the package entry point is not on PATH
+python -m trueframe.cli analyze path/to/image.png
+
+# Useful flags
+trueframe analyze image.jpg --models-dir trueframe/models
+trueframe analyze image.jpg --dl-weights path/to/efficientnet_b4_trueframe.pt
+trueframe analyze image.jpg --no-dl
+```
+
+> Phase 1 accepts local files (and in-memory `PIL.Image` objects via `trueframe.analyzer.analyze_image`). Passing a social-media URL is Phase 2 and currently fails with a clear error.
+
+### Python API
+
+```python
+from PIL import Image
+from trueframe.analyzer import analyze_image, serialize_report
+
+report = analyze_image("photo.jpg")
+print(report["verdict"], report["score"], report["confidence"])
+
+for line in report["explanation"]:
+    print(line)
+
+# JSON-safe copy with raw visualization arrays omitted
+payload = serialize_report(report)
+```
+
+### Deep Learning Training and Evaluation
+
+No detector weights are bundled or fabricated. To train your own checkpoint on a `real/` vs. `synthetic/` ImageFolder layout:
+
+```bash
+pip install -e ".[dl]"
+python scripts/train_classifier.py \
+  --train-dir data/train --val-dir data/val \
+  --output trueframe/models/efficientnet_b4_trueframe.pt \
+  --epochs 10 --batch-size 16
+```
+
+Once that checkpoint exists, `deep_learning` becomes active automatically in the pipeline. Evaluate the full pipeline (and per-module scores) on your own labelled folders:
+
+```bash
+python scripts/evaluate.py \
+  --real-dir data/eval/real \
+  --synthetic-dir data/eval/synthetic \
+  --output reports/eval.json
+```
+
+### Dataset Preparation
+
+Start with `docs/IMAGE_GENERATION_GUIDE.md` for manual generations and
+`data/README.md` for the local layout. Typical commands:
+
+```bash
+# Public subsets (small capped pilot by default; never bulk download)
+pip install -e ".[data]"
+python scripts/fetch_public_subset.py openfake \
+  --root data --split train --revision v2.0 --max-per-provider 20
+python scripts/fetch_public_subset.py mllm \
+  --root data --max-per-provider 20
+
+# Import generations saved under data/generated/ and data/fresh-validation/
+python scripts/dataset.py import-generated \
+  --root data --source-dir generated --manifest data/manifest.jsonl
+python scripts/dataset.py import-generated \
+  --root data --source-dir fresh-validation --manifest data/manifest.jsonl --lock-test
+
+# Validate, normalize, split, derive test-only social copies, export a split
+python scripts/dataset.py validate --manifest data/manifest.jsonl --root data --check-hashes
+python scripts/dataset.py normalize --manifest data/manifest.jsonl --root data
+python scripts/dataset.py split --manifest data/manifest.jsonl \
+  --seed 42 --holdout-provider z-image
+python scripts/dataset.py social --manifest data/manifest.jsonl --root data
+python scripts/dataset.py export --manifest data/manifest.jsonl --root data \
+  --split train --variant normalized --output data/generations-export/train
+```
+
+No dataset images, manifests or derived copies should be committed to git.
+
+### Tests
+
+```bash
+pytest
+# Optional: run checks against local sample images (IMG_7191.JPG, IMG_8493.png, IMG_8563.PNG)
+TRUEFRAME_RUN_SAMPLES=1 pytest tests/test_samples.py
 ```
 
 ---
@@ -301,3 +451,5 @@ MIT License. See [LICENSE](LICENSE) for details.
 - C2PA Specification — https://c2pa.org/specifications/
 - ArtiFact Dataset — https://github.com/awsaf49/artifact
 - GenImage Dataset — https://github.com/GenImage-Dataset/GenImage
+- OpenFake Dataset — https://huggingface.co/datasets/ComplexDataLab/OpenFake
+- MLLM-Generated Image Detection Dataset — https://huggingface.co/datasets/zr-zhang/MLLM-Generated-Image-Detection-Dataset

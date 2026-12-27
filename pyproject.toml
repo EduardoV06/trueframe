@@ -68,6 +68,15 @@ dl = [
 ]
 
 # ---------------------------------------------------------------------------
+# Dataset tooling — optional public-subset fetchers (Phase 1 dataset phase)
+# ---------------------------------------------------------------------------
+data = [
+  "datasets>=2.14",          # OpenFake streaming
+  "huggingface_hub>=0.20",   # MLLM dataset file listing/download
+  "pyarrow>=12",             # parquet backing for datasets
+]
+
+# ---------------------------------------------------------------------------
 # Face geometry — Phase 2
 # ---------------------------------------------------------------------------
 face = [

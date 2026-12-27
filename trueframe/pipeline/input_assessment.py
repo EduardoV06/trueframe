@@ -9,19 +9,41 @@
 
 from __future__ import annotations
 
-import io
 import importlib.util
 import warnings as _warnings
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PIL import Image, ExifTags
+from PIL import Image
 from scipy.ndimage import convolve
 from scipy.special import gamma
 from scipy.optimize import minimize_scalar
 
-import brisque_libsvm
+try:
+    from .common import (
+        CHROMA_COMPRESSED,
+        detect_chroma_subsampling,
+        estimate_jpeg_qfactor,
+        extract_exif,
+        get_image_format,
+    )
+except ImportError:  # direct script execution: python trueframe/pipeline/input_assessment.py
+    from common import (  # type: ignore[no-redef]
+        CHROMA_COMPRESSED,
+        detect_chroma_subsampling,
+        estimate_jpeg_qfactor,
+        extract_exif,
+        get_image_format,
+    )
+
+try:
+    from ..config import PHASE1_MODULES
+except ImportError:
+    try:
+        from trueframe.config import PHASE1_MODULES
+    except ImportError:
+        PHASE1_MODULES = ("fft", "noise_srm", "dct", "exif", "deep_learning")
 
 
 # ---------------------------------------------------------------------------
@@ -41,11 +63,12 @@ COMMON_SCREEN_RESOLUTIONS = {
 QFACTOR_NOISE_THRESHOLD = 50
 QFACTOR_DCT_THRESHOLD   = 30
 
-CHROMA_FULL       = 0
-CHROMA_MODERATE   = 1
-CHROMA_COMPRESSED = 2
-
 FFT_PEAK_THRESHOLD = 3.5
+
+# Cap NIQE feature extraction on very large images: above this many patches,
+# evenly spaced patches are sampled (fixed, deterministic). Keeps CLI latency
+# practical on 4K-6K camera files with negligible effect on the mean feature.
+MAX_NIQE_PATCHES = 256
 
 
 # ---------------------------------------------------------------------------
@@ -206,11 +229,19 @@ def brisque_score(
     features = extract_brisque_features(image)
 
     if model_path is not None and range_path is not None:
+        mod = _load_brisque_module()
+        if mod is None:
+            _warnings.warn(
+                "BRISQUE model loader unavailable. Falling back to heuristic."
+            )
+        else:
             try:
-                m = brisque_libsvm.load_brisque_model(model_path, range_path)
-                return brisque_libsvm.predict_brisque(features, m)
+                m = mod.load_brisque_model(model_path, range_path)
+                return mod.predict_brisque(features, m)
             except Exception as e:
-                _warnings.warn(f"BRISQUE model failed ({e}). Falling back to heuristic.")
+                _warnings.warn(
+                    f"BRISQUE model failed ({e}). Falling back to heuristic."
+                )
 
     alpha_mean = (features[0] + features[18]) / 2.0
     return float(np.clip(abs(alpha_mean - 2.0) * 25.0, 0.0, 100.0))
@@ -244,6 +275,10 @@ def niqe_score(gray: np.ndarray, model_path: Optional[str] = None) -> float:
     threshold     = 0.75 * float(np.mean(variances))
     sharp_patches = [p for p, v in zip(patches, variances) if v >= threshold] or patches
 
+    if len(sharp_patches) > MAX_NIQE_PATCHES:
+        idx = np.linspace(0, len(sharp_patches) - 1, MAX_NIQE_PATCHES).astype(int)
+        sharp_patches = [sharp_patches[i] for i in idx]
+
     F       = np.array([extract_brisque_features(p) for p in sharp_patches])
     mu_test = np.mean(F, axis=0)                                              # (36,)
     cov_t   = np.cov(F, rowvar=False) + np.eye(F.shape[1]) * 1e-6            # (36,36)
@@ -268,65 +303,6 @@ def niqe_score(gray: np.ndarray, model_path: Optional[str] = None) -> float:
             _warnings.warn(f"NIQE model failed ({e}). Falling back to heuristic.")
 
     return float(np.clip(np.mean(np.abs(F[:, 0] - 2.0)) * 3.0, 0.0, 20.0))
-
-
-# ---------------------------------------------------------------------------
-# JPEG Q-Factor
-# ---------------------------------------------------------------------------
-
-def estimate_jpeg_qfactor(image: Image.Image) -> Optional[int]:
-    """
-    Estimates JPEG Q-factor (0–100) from the luminance quantization table.
-    Inverts the Annex K scaling formula (ISO 10918-1): s = median(luma / std50) * 50,
-    then maps s → Q via the piecewise inverse of the libjpeg scaling function.
-    Returns None if no quantization table is present.
-    """
-    qt = getattr(image, 'quantization', None)
-    if not qt:
-        raw = io.BytesIO()
-        try:
-            image.save(raw, format='JPEG', quality=95)
-            raw.seek(0)
-            qt = getattr(Image.open(raw), 'quantization', None)
-        except Exception:
-            return None
-    if not qt:
-        return None
-
-    luma  = np.array(list(qt[0]), dtype=np.float64)
-    std50 = np.array([
-        16, 11, 10, 16,  24,  40,  51,  61,
-        12, 12, 14, 19,  26,  58,  60,  55,
-        14, 13, 16, 24,  40,  57,  69,  56,
-        14, 17, 22, 29,  51,  87,  80,  62,
-        18, 22, 37, 56,  68, 109, 103,  77,
-        24, 35, 55, 64,  81, 104, 113,  92,
-        49, 64, 78, 87, 103, 121, 120, 101,
-        72, 92, 95, 98, 112, 100, 103,  99,
-    ], dtype=np.float64)
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        ratios = np.where(std50 > 0, luma / std50, 1.0)
-
-    s = float(np.median(ratios) * 50.0)
-    if   s <= 1.0:  q = 100
-    elif s <  50.0: q = int(round(50.0 / s * 50.0))
-    else:           q = int(round(100.0 - s / 2.0))
-    return int(np.clip(q, 0, 100))
-
-
-# ---------------------------------------------------------------------------
-# Chroma Subsampling
-# ---------------------------------------------------------------------------
-
-def detect_chroma_subsampling(image: Image.Image) -> dict:
-    """Reads chroma subsampling scheme directly from the JPEG info dict."""
-    code = int(image.info.get('subsampling', -1))
-    return {
-        'scheme':         {0: '4:4:4', 1: '4:2:2', 2: '4:2:0'}.get(code, 'unknown'),
-        'code':           code,
-        'noise_reliable': bool(code in (CHROMA_FULL, CHROMA_MODERATE)),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -455,20 +431,6 @@ def detect_screenshot(
 
 
 # ---------------------------------------------------------------------------
-# EXIF
-# ---------------------------------------------------------------------------
-
-def _extract_exif(image: Image.Image) -> dict:
-    try:
-        raw = image._getexif()  # type: ignore[attr-defined]
-        if not raw:
-            return {}
-        return {ExifTags.TAGS.get(k, k): v for k, v in raw.items()}
-    except Exception:
-        return {}
-
-
-# ---------------------------------------------------------------------------
 # assess_input — entry point
 # ---------------------------------------------------------------------------
 
@@ -490,20 +452,24 @@ def assess_input(
     """
     pipeline_warnings: list[str] = []
 
-    # fmt must be captured before convert() — PIL clears image.format on conversion
-    fmt = getattr(image, 'format', None)
+    # Read format/quantization/EXIF/chroma from the original image BEFORE any
+    # conversion: PIL clears format, quantization tables and some metadata on
+    # convert() (e.g. RGBA PNG -> RGB, CMYK JPEG -> RGB).
+    fmt = get_image_format(image)
+    exif            = extract_exif(image)
+    cam_fields      = {'Make', 'Model', 'FocalLength', 'ExposureTime', 'FNumber'}
+    has_camera_exif = bool(any(k in exif for k in cam_fields))
+
+    jpeg_qfactor      = estimate_jpeg_qfactor(image)
+    chroma            = detect_chroma_subsampling(image)
+
+    original_mode = image.mode
     if image.mode != 'RGB':
         image = image.convert('RGB')
 
     gray = np.array(image.convert('L'), dtype=np.float64)
     size = image.size  # (width, height)
 
-    exif            = _extract_exif(image)
-    cam_fields      = {'Make', 'Model', 'FocalLength', 'ExposureTime', 'FNumber'}
-    has_camera_exif = bool(any(k in exif for k in cam_fields))
-
-    jpeg_qfactor      = estimate_jpeg_qfactor(image)
-    chroma            = detect_chroma_subsampling(image)
     screenshot_result = detect_screenshot(gray, size, exif, image_format=fmt)
 
     # has_camera_exif passed to suppress false positives on native camera resolutions
@@ -519,16 +485,16 @@ def assess_input(
     # -----------------------------------------------------------------------
     # Pipeline activation
     # -----------------------------------------------------------------------
-    all_modules = ['fft', 'noise_srm', 'dct', 'exif', 'deep_learning', 'face_geometry', 'c2pa']
+    all_modules = list(PHASE1_MODULES)
     disabled: set[str] = set()
     weights: dict[str, float] = {m: 1.0 for m in all_modules}
 
     if is_screenshot:
-        disabled.update(['noise_srm', 'exif', 'c2pa'])
+        disabled.update(['noise_srm', 'exif'])
         weights['fft']           *= 0.5
         weights['deep_learning'] *= 1.5
         pipeline_warnings.append(
-            "Screenshot detected — EXIF, SRM and C2PA disabled. "
+            "Screenshot detected — EXIF and SRM disabled. "
             "Deep learning weight increased."
         )
 
@@ -586,8 +552,9 @@ def assess_input(
         'exif':                    exif,
         'has_camera_exif':         has_camera_exif,
         'size':                    size,
-        'mode':                    image.mode,
+        'mode':                    original_mode,
         'format':                  fmt,
+        'is_jpeg':                 bool(fmt in ('JPEG', 'JPG')),
         'active_modules':          active_modules,
         'disabled_modules':        list(disabled),
         'module_weights':          weights,

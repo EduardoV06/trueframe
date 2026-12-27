@@ -54,6 +54,11 @@ import pywt
 from PIL import Image
 from scipy import fftpack, stats
 
+try:
+    from .common import load_gray_float
+except ImportError:  # direct script execution
+    from common import load_gray_float  # type: ignore[no-redef]
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -88,8 +93,7 @@ SPECTRAL_PEAK_MIN      = 10
 # Loading
 # ---------------------------------------------------------------------------
 
-def _load_gray_float(image: Image.Image) -> np.ndarray:
-    return np.array(image.convert('L'), dtype=np.float32)
+_load_gray_float = load_gray_float
 
 
 # ---------------------------------------------------------------------------
