@@ -71,7 +71,21 @@ python scripts/dataset.py social \
 python scripts/dataset.py export \
   --manifest data/manifest.jsonl --root data --split train \
   --variant normalized --output data/generations-export/train
+
+# 8. After installing the optional DL extra, run the detector workflow
+# (probe/selection uses train + validation only; test stays locked)
+pip install -e ".[dl]"
+python scripts/benchmark_detectors.py \
+  --manifest data/manifest.jsonl --data-root data --stage all --top-k 2 \
+  --output-dir reports/detector_benchmark
+python scripts/train_classifier.py \
+  --manifest data/manifest.jsonl --data-root data \
+  --model-name repvit_m0_9 --output trueframe/models/detector.pt
 ```
+
+Manifest-driven training never reads the `test` split. Temperature and decision
+threshold are fitted on `validation` only; checkpoints store input size,
+preprocessing, validation metrics and dataset/split fingerprints.
 
 ## Splitting and leakage rules
 

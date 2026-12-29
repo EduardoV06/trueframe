@@ -1,8 +1,8 @@
 # trueframe/pipeline/deep_learning.py
 #
-# Deep Learning Classifier Module (EfficientNet-B4 baseline)
-# ----------------------------------------------------------
-# Inference wrapper around a fine-tuned EfficientNet-B4 checkpoint trained on
+# Deep Learning Classifier Module (timm backbone, checkpoint agnostic)
+# --------------------------------------------------------------------
+# Inference wrapper around a fine-tuned timm image classifier trained on
 # real vs. synthetic images. Weights are NOT bundled with the repository and
 # are never downloaded automatically: if the optional DL dependencies or the
 # trained checkpoint are absent, the module reports itself as disabled so the
@@ -13,9 +13,16 @@
 #     'state_dict': ...,
 #     'model_name': 'efficientnet_b4',   # optional, default efficientnet_b4
 #     'num_classes': 1,                  # 1 (sigmoid) or 2 (softmax class 1)
-#     'input_size': 380,                 # optional, default 380
+#     'input_size': 380,                 # optional
+#     'preprocessing': {
+#         'resize': 'squash',            # or 'center_crop'
+#         'mean': [...], 'std': [...],
+#     },
+#     'temperature': 1.0,                # optional validation-fit scaling
+#     'calibrated': True,                # optional metadata flag
 #     'threshold': 0.5,                  # optional decision threshold
-#     'metrics': {'auc_roc': ..., ...},  # optional training metadata
+#     'metrics': {...},                  # optional training metadata
+#     'dataset_hash': '...', 'split_hash': '...',
 #   }
 #
 # Output contract (Ensemble Layer): see common.make_result().
@@ -24,9 +31,10 @@
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 from PIL import Image
@@ -50,6 +58,8 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 DEFAULT_MODEL_NAME = "efficientnet_b4"
 DEFAULT_INPUT_SIZE = 380
 DEFAULT_THRESHOLD = 0.5
+DEFAULT_TEMPERATURE = 1.0
+DEFAULT_BATCH_SIZE = 8
 
 
 # ---------------------------------------------------------------------------
@@ -74,15 +84,39 @@ def model_status(model_path: str | Path) -> tuple[bool, Optional[str]]:
     if not path.is_file():
         return False, (
             f"No trained checkpoint found at {path}. "
-            "Train/export weights with scripts/train_classifier.py; "
-            "no pretrained detector weights are bundled or invented."
+            "Train/export weights with scripts/train_classifier.py or "
+            "scripts/benchmark_detectors.py; no pretrained detector weights "
+            "are bundled or invented."
         )
     return True, None
 
 
 # ---------------------------------------------------------------------------
-# Model loading (cached)
+# Device selection and model loading (cached)
 # ---------------------------------------------------------------------------
+
+def _select_device(device: Optional[str]) -> str:
+    """Explicit device override, otherwise automatic cuda -> mps -> cpu."""
+    if device:
+        return str(device)
+    try:
+        import torch
+
+        try:
+            if torch.cuda.is_available():
+                return "cuda"
+        except Exception:
+            pass
+        try:
+            mps = getattr(torch.backends, "mps", None)
+            if mps is not None and mps.is_available():
+                return "mps"
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return "cpu"
+
 
 @lru_cache(maxsize=2)
 def _load_model(model_path: str, device_name: str):
@@ -95,8 +129,10 @@ def _load_model(model_path: str, device_name: str):
         "state_dict" in checkpoint or "model_state_dict" in checkpoint
     ):
         state_dict = checkpoint.get("state_dict") or checkpoint["model_state_dict"]
-        metadata = {k: v for k, v in checkpoint.items()
-                    if k not in ("state_dict", "model_state_dict")}
+        metadata = {
+            k: v for k, v in checkpoint.items()
+            if k not in ("state_dict", "model_state_dict")
+        }
     else:
         state_dict = checkpoint
         metadata = {}
@@ -106,6 +142,29 @@ def _load_model(model_path: str, device_name: str):
     if num_classes not in (1, 2):
         raise ValueError(f"Unsupported num_classes={num_classes} (expected 1 or 2)")
 
+    preprocessing = metadata.get("preprocessing")
+    if not isinstance(preprocessing, dict):
+        preprocessing = {}
+    input_size = int(
+        metadata.get("input_size")
+        or preprocessing.get("input_size")
+        or DEFAULT_INPUT_SIZE
+    )
+    if input_size <= 0:
+        raise ValueError(f"Unsupported input_size={input_size}")
+    resize_mode = str(preprocessing.get("resize") or "squash").lower()
+    if resize_mode not in ("squash", "center_crop"):
+        resize_mode = "squash"
+
+    mean = np.asarray(preprocessing.get("mean", IMAGENET_MEAN), dtype=np.float32)
+    std = np.asarray(preprocessing.get("std", IMAGENET_STD), dtype=np.float32)
+    if mean.shape != (3,) or std.shape != (3,) or np.any(std == 0):
+        raise ValueError("Checkpoint preprocessing mean/std must be 3 values with non-zero std")
+
+    temperature = float(metadata.get("temperature", DEFAULT_TEMPERATURE))
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"Unsupported temperature={temperature}")
+
     model = timm.create_model(model_name, pretrained=False, num_classes=num_classes)
     model.load_state_dict(state_dict)
     model.to(device_name)
@@ -114,110 +173,142 @@ def _load_model(model_path: str, device_name: str):
     config = {
         "model_name": model_name,
         "num_classes": num_classes,
-        "input_size": int(metadata.get("input_size", DEFAULT_INPUT_SIZE)),
+        "input_size": input_size,
+        "preprocessing": {
+            "resize": resize_mode,
+            "mean": mean.astype(float).tolist(),
+            "std": std.astype(float).tolist(),
+            "input_size": input_size,
+        },
+        "mean": mean,
+        "std": std,
+        "temperature": temperature,
         "threshold": float(metadata.get("threshold", DEFAULT_THRESHOLD)),
+        "calibrated": bool(metadata.get("calibrated", False)),
         "metrics": metadata.get("metrics"),
+        "dataset_hash": metadata.get("dataset_hash"),
+        "split_hash": metadata.get("split_hash"),
     }
     return model, config
 
 
-def _preprocess(image: Image.Image, input_size: int):
+# ---------------------------------------------------------------------------
+# Preprocessing and probability helpers
+# ---------------------------------------------------------------------------
+
+def _prepare_image(
+    image: Image.Image, input_size: int, resize_mode: str = "squash"
+) -> Image.Image:
+    rgb = image.convert("RGB")
+    if resize_mode == "center_crop":
+        width, height = rgb.size
+        scale = input_size / float(min(width, height))
+        new_size = (max(input_size, int(round(width * scale))),
+                    max(input_size, int(round(height * scale))))
+        resized = rgb.resize(new_size, Image.BILINEAR)
+        left = (resized.size[0] - input_size) // 2
+        top = (resized.size[1] - input_size) // 2
+        return resized.crop((left, top, left + input_size, top + input_size))
+    return rgb.resize((input_size, input_size), Image.BILINEAR)
+
+
+def _preprocess_batch(
+    images: Sequence[Image.Image],
+    input_size: int,
+    mean: Optional[Sequence[float] | np.ndarray] = None,
+    std: Optional[Sequence[float] | np.ndarray] = None,
+    resize_mode: str = "squash",
+):
     import torch
 
-    rgb = image.convert("RGB").resize((input_size, input_size), Image.BILINEAR)
-    arr = np.asarray(rgb, dtype=np.float32) / 255.0
-    arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
-    tensor = torch.from_numpy(np.ascontiguousarray(arr.transpose(2, 0, 1)))
-    return tensor.unsqueeze(0)
+    mean_arr = (
+        np.asarray(mean, dtype=np.float32)
+        if mean is not None else IMAGENET_MEAN
+    )
+    std_arr = (
+        np.asarray(std, dtype=np.float32)
+        if std is not None else IMAGENET_STD
+    )
+    arrays = []
+    for image in images:
+        prepared = _prepare_image(image, input_size, resize_mode)
+        arr = np.asarray(prepared, dtype=np.float32) / 255.0
+        arr = (arr - mean_arr) / std_arr
+        arrays.append(np.ascontiguousarray(arr.transpose(2, 0, 1)))
+    stacked = np.stack(arrays, axis=0)
+    return torch.from_numpy(stacked)
 
 
-def _select_device(device: Optional[str]) -> str:
-    if device:
-        return device
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
-    return "cpu"
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-def analyze_deep_learning(
+def _preprocess(
     image: Image.Image,
-    assessment: Optional[dict] = None,
-    model_path: Optional[str | Path] = None,
-    device: Optional[str] = None,
-) -> dict:
-    """
-    Runs the fine-tuned EfficientNet-B4 classifier when dependencies and a
-    checkpoint are available; otherwise returns a disabled module result with
-    an explicit reason (never a fabricated score).
-    """
-    module_warnings: list[str] = []
-    ensemble_weight = 1.0
+    input_size: int,
+    mean: Optional[Sequence[float] | np.ndarray] = None,
+    std: Optional[Sequence[float] | np.ndarray] = None,
+    resize_mode: str = "squash",
+):
+    return _preprocess_batch([image], input_size, mean, std, resize_mode)
 
-    if assessment is not None:
-        if "deep_learning" not in assessment.get("active_modules", ["deep_learning"]):
-            return disabled_result(
-                "deep_learning", "deep_learning module disabled by input_assessment."
+
+def _sigmoid(values: np.ndarray) -> np.ndarray:
+    out = np.empty_like(values, dtype=np.float64)
+    positive = values >= 0
+    out[positive] = 1.0 / (1.0 + np.exp(-values[positive]))
+    exp_values = np.exp(values[~positive])
+    out[~positive] = exp_values / (1.0 + exp_values)
+    return out
+
+
+def _logits_to_probabilities(
+    logits: np.ndarray, num_classes: int, temperature: float
+) -> np.ndarray:
+    scaled = np.asarray(logits, dtype=np.float64) / float(temperature)
+    if num_classes == 1:
+        return _sigmoid(scaled.reshape(-1))
+    if num_classes == 2:
+        if scaled.ndim != 2 or scaled.shape[1] != 2:
+            raise ValueError(
+                f"Expected (batch, 2) logits for num_classes=2, got {scaled.shape}"
             )
-        ensemble_weight = assessment.get("module_weights", {}).get("deep_learning", 1.0)
+        shifted = scaled - np.max(scaled, axis=1, keepdims=True)
+        exp_values = np.exp(shifted)
+        return exp_values[:, 1] / np.sum(exp_values, axis=1)
+    raise ValueError(f"Unsupported num_classes={num_classes}")
 
-    deps_ok, deps_reason = dependency_status()
-    if not deps_ok:
-        return disabled_result("deep_learning", deps_reason or "dependencies missing")
 
-    checkpoint_path = Path(model_path) if model_path is not None else DEFAULT_DL_WEIGHTS
-    weights_ok, weights_reason = model_status(checkpoint_path)
-    if not weights_ok:
-        return disabled_result(
-            "deep_learning", weights_reason or "checkpoint missing"
-        )
-
-    device_name = _select_device(device)
-    try:
-        model, config = _load_model(str(checkpoint_path), device_name)
-    except Exception as exc:
-        return disabled_result(
-            "deep_learning", f"failed to load checkpoint {checkpoint_path}: {exc}"
-        )
-
-    try:
-        import torch
-
-        tensor = _preprocess(image, config["input_size"]).to(device_name)
-        with torch.no_grad():
-            logits = model(tensor)
-            if config["num_classes"] == 1:
-                probability = float(torch.sigmoid(logits).reshape(-1)[0].item())
-            else:
-                probability = float(torch.softmax(logits, dim=1)[0, 1].item())
-    except Exception as exc:
-        return disabled_result("deep_learning", f"inference failed: {exc}")
-
+def _build_result(
+    probability: float,
+    raw_probability: float,
+    *,
+    config: dict,
+    checkpoint_path: Path,
+    device_name: str,
+    ensemble_weight: float,
+) -> dict:
     probability = float(np.clip(probability, 0.0, 1.0))
-    threshold = config["threshold"]
+    raw_probability = float(np.clip(raw_probability, 0.0, 1.0))
+    threshold = float(config["threshold"])
     predicted_label = "synthetic" if probability >= threshold else "real"
 
+    module_warnings: list[str] = []
     # Heuristic uncertainty: confident far from 0.5, ambiguous near 0.5.
-    # Replace with temperature/calibration once validation data is available.
     confidence = float(np.clip(0.5 + abs(probability - 0.5), 0.5, 1.0))
 
     if abs(probability - threshold) < 0.10:
         module_warnings.append(
             f"Probability {probability:.3f} is close to decision threshold "
-            f"{threshold:.2f} — low margin."
+            f"{threshold:.2f}; low margin."
         )
-    module_warnings.append(
-        "Deep learning confidence is heuristic (distance from 0.5) until the "
-        "model is calibrated on a validation set."
-    )
+    if config.get("calibrated"):
+        module_warnings.append(
+            "Temperature and threshold were fitted on validation data; "
+            "confidence is derived from the probability margin, not a "
+            "conformal guarantee."
+        )
+    else:
+        module_warnings.append(
+            "Deep learning confidence is heuristic (distance from 0.5) until the "
+            "model is calibrated on a validation set."
+        )
 
     return make_result(
         "deep_learning",
@@ -227,19 +318,165 @@ def analyze_deep_learning(
         ensemble_weight=ensemble_weight,
         features={
             "probability_synthetic": round(probability, 6),
+            "uncalibrated_probability_synthetic": round(raw_probability, 6),
             "predicted_label": predicted_label,
             "threshold": threshold,
+            "temperature": float(config.get("temperature", DEFAULT_TEMPERATURE)),
+            "calibrated": bool(config.get("calibrated", False)),
             "confidence_heuristic": True,
             "model": config["model_name"],
             "input_size": config["input_size"],
             "num_classes": config["num_classes"],
+            "preprocessing": config.get("preprocessing"),
             "checkpoint": str(checkpoint_path),
             "device": device_name,
+            "dataset_hash": config.get("dataset_hash"),
+            "split_hash": config.get("split_hash"),
             "training_metrics": config.get("metrics"),
         },
         visualizations={},
         warnings=module_warnings,
     )
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+def analyze_deep_learning_batch(
+    images: Sequence[Image.Image],
+    assessment: Optional[dict | Sequence[Optional[dict]]] = None,
+    model_path: Optional[str | Path] = None,
+    device: Optional[str] = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> list[dict]:
+    """
+    Runs the checkpoint on a batch of images in chunks, returning one module
+    result per input image in the original order. Missing dependencies or a
+    missing checkpoint produce disabled results for every image.
+    """
+    image_list = list(images)
+    if not image_list:
+        return []
+    if int(batch_size) <= 0:
+        raise ValueError("batch_size must be >= 1")
+    batch_size = int(batch_size)
+
+    if isinstance(assessment, (list, tuple)):
+        if len(assessment) != len(image_list):
+            raise ValueError("assessment list must match images length")
+        assessments: list[Optional[dict]] = list(assessment)
+    else:
+        assessments = [assessment] * len(image_list)
+
+    results: list[Optional[dict]] = [None] * len(image_list)
+    enabled_indices: list[int] = []
+    weights: dict[int, float] = {}
+    for index, item_assessment in enumerate(assessments):
+        if item_assessment is not None and "deep_learning" not in (
+            item_assessment.get("active_modules", ["deep_learning"])
+        ):
+            results[index] = disabled_result(
+                "deep_learning", "deep_learning module disabled by input_assessment."
+            )
+            continue
+        weight = 1.0
+        if item_assessment is not None:
+            weight = float(
+                item_assessment.get("module_weights", {}).get("deep_learning", 1.0)
+            )
+        weights[index] = weight
+        enabled_indices.append(index)
+
+    if not enabled_indices:
+        return [result for result in results if result is not None]
+
+    def _disable_all(reason: str) -> list[dict]:
+        return [
+            existing if existing is not None
+            else disabled_result("deep_learning", reason)
+            for existing in results
+        ]
+
+    deps_ok, deps_reason = dependency_status()
+    if not deps_ok:
+        return _disable_all(deps_reason or "dependencies missing")
+
+    checkpoint_path = Path(model_path) if model_path is not None else DEFAULT_DL_WEIGHTS
+    weights_ok, weights_reason = model_status(checkpoint_path)
+    if not weights_ok:
+        return _disable_all(weights_reason or "checkpoint missing")
+
+    device_name = _select_device(device)
+    try:
+        model, config = _load_model(str(checkpoint_path), device_name)
+    except Exception as exc:
+        return _disable_all(f"failed to load checkpoint {checkpoint_path}: {exc}")
+
+    import torch
+
+    for start in range(0, len(enabled_indices), batch_size):
+        chunk_indices = enabled_indices[start:start + batch_size]
+        try:
+            tensor = _preprocess_batch(
+                [image_list[i] for i in chunk_indices],
+                config["input_size"],
+                config.get("mean"),
+                config.get("std"),
+                (config.get("preprocessing") or {}).get("resize", "squash"),
+            ).to(device_name)
+            with torch.no_grad():
+                logits_tensor = model(tensor)
+            logits = logits_tensor.detach().float().cpu().numpy()
+            if logits.shape[0] != len(chunk_indices):
+                raise ValueError(
+                    f"model returned {logits.shape[0]} logits for "
+                    f"{len(chunk_indices)} images"
+                )
+            calibrated_probs = _logits_to_probabilities(
+                logits, config["num_classes"], config["temperature"]
+            )
+            raw_probs = _logits_to_probabilities(
+                logits, config["num_classes"], DEFAULT_TEMPERATURE
+            )
+            for offset, image_index in enumerate(chunk_indices):
+                results[image_index] = _build_result(
+                    float(calibrated_probs[offset]),
+                    float(raw_probs[offset]),
+                    config=config,
+                    checkpoint_path=checkpoint_path,
+                    device_name=device_name,
+                    ensemble_weight=weights[image_index],
+                )
+        except Exception as exc:
+            for image_index in chunk_indices:
+                results[image_index] = disabled_result(
+                    "deep_learning", f"inference failed: {exc}"
+                )
+
+    return [result if result is not None else disabled_result(
+        "deep_learning", "inference did not produce a result"
+    ) for result in results]
+
+
+def analyze_deep_learning(
+    image: Image.Image,
+    assessment: Optional[dict] = None,
+    model_path: Optional[str | Path] = None,
+    device: Optional[str] = None,
+) -> dict:
+    """
+    Runs the fine-tuned classifier when dependencies and a checkpoint are
+    available; otherwise returns a disabled module result with an explicit
+    reason (never a fabricated score).
+    """
+    return analyze_deep_learning_batch(
+        [image],
+        assessment=assessment,
+        model_path=model_path,
+        device=device,
+        batch_size=1,
+    )[0]
 
 
 # Alias matching the other modules' naming style
@@ -255,7 +492,7 @@ if __name__ == "__main__":
     import json
 
     parser = argparse.ArgumentParser(
-        description="TrueFrame — Deep Learning Classifier Module",
+        description="TrueFrame - Deep Learning Classifier Module",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("image", help="Path to the image to analyze.")

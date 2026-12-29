@@ -17,7 +17,7 @@ Ground rules that apply to every phase:
 
 ---
 
-## Phase 1 — Dataset tooling and image-generation guide (current)
+## Phase 1 — Dataset tooling and image-generation guide
 
 **Goal:** make it possible to collect a traceable, leakage-safe dataset while the
 rest of the work is still being built.
@@ -59,20 +59,23 @@ streaming/video work.
 
 Deliverables:
 
-- Batched inference in `trueframe/pipeline/deep_learning.py` with automatic
+- [x] Batched inference in `trueframe/pipeline/deep_learning.py` with automatic
   `cuda` → `mps` → `cpu` device selection (explicit override still supported).
-- Backbone shortlist benchmark (frozen linear probe first, then fine-tune the top
-  candidates), expected to include permissively licensed lightweight families such
-  as RepViT, MobileNetV4, EfficientViT and EdgeNeXt, with a heavier model only as
-  an accuracy upper bound.
-- Training script upgrades: manifest-driven grouped splits, augmentation,
+- [x] Backbone shortlist benchmark (frozen linear probe first, then fine-tune the top
+  candidates), including lightweight families RepViT, MobileNetV4, EfficientViT
+  and EdgeNeXt, with EfficientNet-B4 as a heavier upper bound
+  (`scripts/benchmark_detectors.py`).
+- [x] Training script upgrades: manifest-driven grouped splits, augmentation,
   early stopping, validation-only threshold/temperature calibration, checkpoint
-  metadata including input size, preprocessing, dataset/split hash and metrics.
-- Evaluation report with AUC-ROC, TPR@1%FPR / TPR@5%FPR, F1, accuracy, Brier/ECE,
+  metadata including input size, preprocessing, dataset/split hash and metrics
+  (`scripts/train_classifier.py`, `trueframe/training.py`).
+- [x] Evaluation report with AUC-ROC, TPR@1%FPR / TPR@5%FPR, F1, accuracy, Brier/ECE,
   per-provider / per-category / social-copy slices, model size and CPU/MPS/CUDA
   latency/throughput at batch sizes 1, 8 and 32.
-- Select one checkpoint by held-out/cross-provider performance versus
-  latency/size, not by a single in-distribution number.
+- [x] Candidate ranking/selection logic by robust cross-provider AUROC within a
+  tolerance of the best, then latency/size (not by a single in-distribution
+  number). Actual trained checkpoints and measured benchmark numbers are not
+  fabricated: they require running the workflow on the local dataset in Phase 4.
 
 **Stop for review after Phase 2.** Suggested commit message:
 `feat: add lightweight detector benchmark and fine-tuning workflow`.
